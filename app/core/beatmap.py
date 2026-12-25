@@ -133,7 +133,8 @@ class HitObject:
 
     @property
     def is_hold(self) -> bool:
-        return self.end_time is not None and self.end_time > self.time
+        # 类型 128 即使头尾同毫秒，在 lazer 里仍有头、尾两个判定。
+        return self.end_time is not None and self.end_time >= self.time
 
 
 @dataclass
@@ -149,6 +150,17 @@ class Beatmap:
     meta: dict = field(default_factory=dict)
     general: dict = field(default_factory=dict)
     events: list = field(default_factory=list)
+    hashes: dict[str, str] = field(default_factory=dict)
+    circle_size: float | None = None
+
+    def identity(self, expected: str) -> str:
+        """同一次读取产生原始和换行哈希，供匹配、提示及存档共同检查。"""
+        key = (expected or "").strip().lower()
+        if not key or not self.md5:
+            return "unknown"
+        if key == self.md5.lower():
+            return "raw"
+        return "lineEndings" if key in self.hashes.values() else "mismatch"
 
     # ---- 便捷属性 -------------------------------------------------------
     @property
@@ -190,11 +202,24 @@ class Beatmap:
 
     @property
     def background_path(self) -> str:
-        """背景图的绝对路径。lazer 把文件拆开存时找不到，返回空串。"""
+        """背景图的绝对路径。lazer 把文件拆开存时找不到，返回空串。
+
+        校验解析后的路径必须留在谱面目录内，防止恶意 .osu 通过绝对路径或 `..`
+        越界读取本机任意图片文件。
+        """
         name = self.background_filename
-        if not name:
+        if not name or not self.path:
             return ""
-        p = os.path.join(os.path.dirname(self.path), name.replace("/", os.sep))
+        rel = name.replace("/", os.sep).replace("\\", os.sep)
+        if os.path.isabs(rel) or rel.startswith(os.sep):
+            return ""
+        base = os.path.abspath(os.path.dirname(self.path))
+        p = os.path.abspath(os.path.join(base, rel))
+        try:
+            if os.path.commonpath([base, p]) != base:
+                return ""
+        except ValueError:
+            return ""
         return p if _isfile(p) else ""
 
     # ---- 时间轴 / 密度 --------------------------------------------------
@@ -248,6 +273,10 @@ def compute_md5_variants(path: str) -> dict[str, str]:
     """
     with open(long_path(path), "rb") as f:
         raw = f.read()
+    return _hashes(raw)
+
+
+def _hashes(raw: bytes) -> dict[str, str]:
     out = {"raw": hashlib.md5(raw).hexdigest()}
     # 统一换行到 \n
     norm_lf = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
@@ -410,7 +439,7 @@ def _keys_from(difficulty: dict[str, str]) -> int:
     """CircleSize 就是键数（可能是 "4.0" 这类浮点）；读不到时按 4K 处理。"""
     try:
         keys = int(round(float(difficulty.get("CircleSize", "4"))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         keys = 4
     return max(1, min(18, keys))
 
@@ -430,17 +459,12 @@ def _float_field(fields: dict[str, str], key: str, default: float) -> float:
         return default
 
 
-def _file_md5(path: str) -> str:
-    """谱面文件的原始字节 MD5（回放头里记的就是它）。"""
-    if not path or not os.path.isfile(path):
-        return ""
-    try:
-        return compute_md5_variants(path)["raw"]
-    except OSError:
-        return ""
-
-
-def parse_osu_text(text: str, path: str = "") -> Beatmap:
+def parse_osu_text(text: str, path: str = "", *, hashes: dict[str, str] | None = None) -> Beatmap:
+    if hashes is None:
+        try:
+            hashes = compute_md5_variants(path) if path else {}
+        except OSError:
+            hashes = {}
     general, meta, difficulty, timing_points, events, objects, pending_x = _scan_sections(text)
 
     keys = _keys_from(difficulty)
@@ -452,7 +476,9 @@ def parse_osu_text(text: str, path: str = "") -> Beatmap:
 
     return Beatmap(
         path=path,
-        md5=_file_md5(path),
+        md5=hashes.get("raw", ""),
+        hashes=hashes,
+        circle_size=_float_field(difficulty, "CircleSize", 0.0),
         keys=keys,
         od=_float_field(difficulty, "OverallDifficulty", 5.0),
         hp=_float_field(difficulty, "HPDrainRate", 5.0),
@@ -468,7 +494,7 @@ def parse_osu_text(text: str, path: str = "") -> Beatmap:
 def parse_osu_file(path: str) -> Beatmap:
     with open(long_path(path), "rb") as f:
         data = f.read()
-    return parse_osu_text(_decode(data), path)
+    return parse_osu_text(_decode(data), path, hashes=_hashes(data))
 
 
 # --------------------------------------------------------------------------- 判定窗口
@@ -518,24 +544,33 @@ def _difficulty_range(od: float, min_v: float, mid_v: float, max_v: float) -> fl
     return mid_v
 
 
-def lazer_windows(od: float) -> dict[str, float]:
-    """lazer 的 mania 判定窗。
+class LazerWindows(dict):
+    """兼容原来的映射接口，并保留再次调整倍率所需的原始参数。"""
 
-    和 stable 的差别不只是公式：lazer 把每个窗口算成 `floor(值) + 0.5`，也就是
-    「半开区间向右挪半毫秒」——边界上那些差 0.2ms 的音，两边会判成不同档。
-    stable 那边是直接 floor 成整数（见 judgement_windows）。
+    def __init__(self, od, classic, values):
+        super().__init__(values)
+        self.od = od
+        self.classic = classic
 
-    另外 lazer 的 PERFECT 是随 OD 变的（22.4 / 19.4 / 13.9），stable 的 V1 固定 16。
-    """
+
+def lazer_windows(od: float, rate: float = 1.0, mods=None, *, classic=False) -> dict[str, float]:
+    """ManiaHitWindows.updateWindows：连续 OD 插值后乘倍率，仅在最后取整。"""
     od = max(0.0, min(10.0, od))
-    return {
-        "perfect": float(math.floor(_difficulty_range(od, 22.4, 19.4, 13.9)) + 0.5),
-        "great": float(math.floor(_difficulty_range(od, 64.0, 49.0, 34.0)) + 0.5),
-        "good": float(math.floor(_difficulty_range(od, 97.0, 82.0, 67.0)) + 0.5),
-        "ok": float(math.floor(_difficulty_range(od, 127.0, 112.0, 97.0)) + 0.5),
-        "meh": float(math.floor(_difficulty_range(od, 151.0, 136.0, 121.0)) + 0.5),
-        "miss": float(math.floor(_difficulty_range(od, 188.0, 173.0, 158.0)) + 0.5),
+    mods = set(mods or ())
+    scale = float(rate or 1.0)
+    if "HR" in mods:
+        scale /= 1.4
+    elif "EZ" in mods:
+        scale *= 1.4
+    raw = {
+        "perfect": 16.0 if classic else _difficulty_range(od, 22.4, 19.4, 13.9),
+        "great": 64 - 3 * od,
+        "good": 97 - 3 * od,
+        "ok": 127 - 3 * od,
+        "meh": 151 - 3 * od,
+        "miss": 188 - 3 * od,
     }
+    return LazerWindows(od, classic, {k: math.floor(v * scale + 1e-9) + 0.5 for k, v in raw.items()})
 
 
 def judge_with_windows(offset_ms: float, windows: dict[str, float], scale: float = 1.0) -> str:
