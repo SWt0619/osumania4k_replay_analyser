@@ -25,6 +25,8 @@ from __future__ import annotations
 import bisect
 from dataclasses import dataclass, field
 
+from .scoring import Event
+
 # 判定名：顺序就是 stable 的档位高低，越靠前越好
 GRADES = ("perfect", "great", "good", "ok", "meh", "miss")
 _RANK = {name: i for i, name in enumerate(GRADES)}
@@ -51,6 +53,8 @@ class NoteState:
     is_held: bool = False
     press_time: int = 0
     press_recorded: bool = False
+    first_press: int | None = None
+    break_at: int | None = None
     release_time: int = 0
     release_recorded: bool = False
     head_judged: bool = False
@@ -62,7 +66,7 @@ class NoteState:
 
     @property
     def delta(self) -> int | None:
-        return self.press_time - self.start if self.press_recorded else None
+        return self.first_press - self.start if self.first_press is not None else None
 
     @property
     def release_delta(self) -> int | None:
@@ -77,6 +81,7 @@ class Simulation:
     # 判定**产生**的顺序（物件下标）。分数里的 bonus 是逐个累积的，
     # 同一时刻的和弦里谁先判会改变后续每一下的 bonus，必须按状态机的顺序算分。
     sequence: list[int] = field(default_factory=list)
+    events: list[Event] = field(default_factory=list)
 
     def counts(self) -> dict[str, int]:
         out = {name: 0 for name in GRADES}
@@ -110,6 +115,8 @@ class _Engine:
         self.frames = sorted(frames, key=lambda f: f[0])
         self.ghosts: list[tuple[int, int]] = []
         self.sequence: list[int] = []
+        self.events: list[Event] = []
+        self.now = -10**9
 
         # stable 按 StartTime 有序插入，同一个 StartTime 的后来者排在后面
         ordered = sorted(
@@ -149,15 +156,17 @@ class _Engine:
             self.last_judged_start[note.column], note.start)
         note.judgement = _grade_by(note.press_time - note.start, self.win) if note.is_held else "miss"
         self.sequence.append(note.index)
+        self.events.append(Event(note.index, "tap", note.start, self.now, note.judgement, note.delta))
 
     def _judge_hold_head(self, note: NoteState) -> None:
         """ManiaLongNote::judgeLongNoteHead —— 非 ScoreV2 不产生判定（V1 头尾合并）。"""
         if note.is_held:
             note.last_tick = note.press_time
-        if self.v2 and not note.was_broken and not note.head_judged:
+        if self.v2 and not note.head_judged:
             note.head_judgement = (
                 _grade_by(note.press_time - note.start, self.win) if note.is_held else "miss"
             )
+            self.events.append(Event(note.index, "head", note.start, self.now, note.head_judgement, note.delta))
         note.head_judged = True
 
     def _dim_check(self, note: NoteState, now: int) -> None:
@@ -186,6 +195,10 @@ class _Engine:
         if now < note.end - self.w50:
             if note.is_held:
                 return "wait"
+            if not note.was_broken or (note.release_recorded and note.release_time == now):
+                if note.break_at is None:
+                    note.break_at = now
+                self.events.append(Event(note.index, "break", now, now))
             note.was_broken = True
             return "break"
         # 守卫 3：还按着、也没到 EndTime + W50 ⇒ 继续等
@@ -197,11 +210,17 @@ class _Engine:
             self.last_judged_start[note.column], note.start)
         self.sequence.append(note.index)
         if self.v2:
-            note.judgement = _grade_by((note.release_time - note.end) / 1.5, self.win)
-            if note.judgement != "miss" and (note.was_broken or not note.head_judged):
+            if not note.head_judged:
+                self._judge_hold_head(note)
+            note.judgement = (_grade_by((note.release_time - note.end) / 1.5, self.win)
+                              if note.release_recorded and not note.is_held else "miss")
+            if note.judgement != "miss" and (note.was_broken or note.head_judgement == "miss"):
                 note.judgement = _worse(note.judgement, "meh")
         else:
             note.judgement = self._v1_hold_grade(note, now)
+        self.events.append(Event(note.index, "tail" if self.v2 else "hold",
+                                 note.end if self.v2 else note.start, self.now, note.judgement,
+                                 note.release_delta if self.v2 else note.delta))
         return "judged"
 
     def _v1_hold_grade(self, note: NoteState, now: int) -> str:
@@ -210,6 +229,9 @@ class _Engine:
         effStart 把「提前按下的量」镜像到尾部，effEnd 把「晚松的量」镜像回尾部，
         所以同一个方向的偏差不会被算两遍 —— 这就是官方那句「整体误差」的来历。
         """
+        if not note.press_recorded or (not note.is_held and not note.release_recorded):
+            return "miss"
+
         press = note.press_time
         if press < note.start - self.w50:
             eff_start = note.end - 1
@@ -331,7 +353,7 @@ class _Engine:
                 return
             if not note.is_hold:
                 note.is_held = True
-                note.press_time = now
+                note.press_time = note.first_press = now
                 note.press_recorded = True
                 consumed[col] = True
                 self._judge_rice(note)
@@ -339,6 +361,8 @@ class _Engine:
             if note.is_held:
                 return
             note.press_time = now
+            if note.first_press is None and not note.head_judged and not note.was_broken:
+                note.first_press = now
             note.press_recorded = True
             consumed[col] = True
             note.is_held = True
@@ -353,6 +377,8 @@ class _Engine:
                 if now - note.last_tick >= LN_TICK_MS:
                     note.last_tick += LN_TICK_MS
                     note.ticks += 1
+                    if not self.v2:
+                        self.events.append(Event(note.index, "tick", note.last_tick, now))
             return
 
         # 已松开
@@ -403,34 +429,29 @@ class _Engine:
 
     def _settle(self) -> None:
         """回放结束后按到期时间逐个补判，直到没有待判物件。"""
-        for _ in range(1 << 20):
-            pending = [n for n in self.notes if not n.is_judged]
-            if not pending:
-                return
-            n = min(pending, key=lambda x: x.end + (self.w100 * 1.5 if self.v2 and x.is_hold else self.w100))
-            when = int(n.end + (self.w100 * 1.5 if self.v2 and n.is_hold else self.w100))
-            when = max(when, n.end + int(self.w50) + 1, n.start + int(self.w50) + 1)
+        pending = sorted((n for n in self.notes if not n.is_judged),
+                         key=lambda n: n.end + (self.w100 * 1.5 if self.v2 and n.is_hold else self.w100))
+        for n in pending:
+            when = max(self.now, n.end + int(self.w50) + 1,
+                       int(n.end + (self.w100 * 1.5 if self.v2 and n.is_hold else self.w100)))
+            self.now = when
             # 结算时列状态保持原样（官方的 resyncColumns 只做 wasHeld = isHeld）：
             # 把它当成「松手」会把 releaseTime 改成本次结算时刻，V2 的尾判就凭空
             # 变好一档——实测一根 140328 提前松手、之后再没按回来的长条，
             # 官方按 -201ms 判漏，我们因为这一行算成了 meh。
             for c in range(self.keys):
                 self.was_held[c] = self.held[c]
-            before = n.is_judged
             if n.is_hold:
                 self._judge_hold(n, when)
             else:
                 self._judge_rice(n)
-            if n.is_judged == before:
-                n.is_judged = True
-                n.judgement = "miss"
 
     def run(self) -> Simulation:
         keys = self.keys
         cmap = self.column_map
         prev_extra = 0
         for time_ms, mask in self.frames:
-            now = int(time_ms)
+            now = self.now = int(time_ms)
             bits = int(mask)
             for c in range(keys):
                 self.was_held[c] = self.held[c]
@@ -453,11 +474,7 @@ class _Engine:
                     self.ghosts.append((now, c))
             prev_extra = extra
         self._settle()
-        for n in self.notes:
-            if not n.judgement:
-                n.judgement = "miss"
-                self.sequence.append(n.index)
-        return Simulation(self.notes, self.ghosts, self.win, self.sequence)
+        return Simulation(self.notes, self.ghosts, self.win, self.sequence, self.events)
 
 
 def simulate(objects, frames, windows, score_v2: bool = False, keys: int = 4,
