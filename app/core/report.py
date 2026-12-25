@@ -105,19 +105,49 @@ def _rates_text(rates: list[float]) -> str:
     return " / ".join("%g" % r for r in sorted(rates))
 
 
-def _grade(acc: float, ur: float, error_rate: float) -> tuple[str, str]:
-    """返回 (等级, 等级说明)。"""
-    if acc >= 99.5 and ur < 85 and error_rate < 0.6:
-        return ("S", "几乎无可挑剔")
-    if acc >= 98.5 and ur < 110:
-        return ("A+", "非常扎实")
-    if acc >= 96.5:
-        return ("A", "整体很稳")
-    if acc >= 92:
-        return ("B", "基本掌握，还有明显提升空间")
-    if acc >= 85:
-        return ("C", "能打下来，但稳定性不足")
-    return ("D", "这张图超出了你的能力范围")
+_OFFICIAL_GRADES = ("SSH", "SH", "SS", "S", "A", "B", "C", "D", "F")
+
+
+def _grade(acc: float, ur: float, error_rate: float, summary: dict | None = None) -> tuple[str, str]:
+    """返回 (官方 osu! 评级, 表现评语)。
+
+    评级统一与 osu!mania 官方口径对齐（SS/S/A/B/C/D/F 及 SSH/SH），
+    不再自造 A+ 导致总览大圆环与旁边回放原分评级同屏打架。
+    """
+    sm = summary or {}
+    rank = str(sm.get("rank") or "").strip().upper()
+    if rank in _OFFICIAL_GRADES:
+        letter = rank
+    else:
+        counts = sm.get("counts") or {}
+        has_top = bool(counts.get("perfect") or counts.get("great"))
+        has_low = bool(counts.get("good") or counts.get("ok") or counts.get("meh") or counts.get("miss"))
+        if (has_top and not has_low) or acc >= 100.0:
+            letter = "SS"
+        elif acc >= 95.0:
+            letter = "S"
+        elif acc >= 90.0:
+            letter = "A"
+        elif acc >= 80.0:
+            letter = "B"
+        elif acc >= 70.0:
+            letter = "C"
+        else:
+            letter = "D"
+
+    if acc >= 99.5 and (ur <= 0 or ur < 85) and error_rate < 0.6:
+        desc = "几乎无可挑剔"
+    elif acc >= 98.5 and (ur <= 0 or ur < 115):
+        desc = "非常扎实"
+    elif acc >= 96.5:
+        desc = "整体很稳"
+    elif acc >= 93.0:
+        desc = "基本掌握，还有提升空间"
+    elif acc >= 88.0:
+        desc = "能打下来，但稳定性不足"
+    else:
+        desc = "当前难度偏高"
+    return (letter, desc)
 
 
 def _stability_word(ur: float) -> str:
@@ -146,25 +176,22 @@ MIN_OFFSET_ADVICE_MS = 15.0
 def _bias_sentence(median_delta: float) -> tuple[str, bool]:
     """返回（描述, 是否值得动 offset）。
 
-    这里的 median_delta 是**带符号**的中位数，全文统一叫「整局偏移」：正 = 整体打晚，
-    负 = 整体打早。它和「击打偏差」（每次击打偏离目标的幅度，取绝对值）不是同一个量 ——
-    有早有晚时整局偏移可能接近 0，但每次击打的偏差照样有十几毫秒。
-    以前两处都叫「中位偏差」，于是同一个页面里出现了 0.0ms 和 10.0ms 两个数。
+    偏移 < 4ms 时正文留空（右侧已有精确读数、亮点栏也会给正反馈），避免无意义凑字数。
     """
     d = median_delta
     if abs(d) < 4:
-        return ("没有出现整体打早或打晚的情况（整局偏移 %+.1fms）。" % d, False)
+        return ("", False)
     direction = "偏晚" if d > 0 else "偏早"
     if abs(d) < 10:
-        return ("整体略微%s（整局偏移 %+.1fms），但还属于可接受范围。" % (direction, d), False)
+        return ("整体略微%s（整局偏移 %+.1fms），属于正常手感波动范围。" % (direction, d), False)
     if abs(d) < MIN_OFFSET_ADVICE_MS:
         return (
-            "整体%s（整局偏移 %+.1fms），方向一致但幅度不大——单凭一张图还不足以判定是延迟问题，"
-            "先别动 offset。" % (direction, d),
+            "整体%s（整局偏移 %+.1fms），方向一致但单凭一张图还不足以判定是延迟问题，先别动 offset。"
+            % (direction, d),
             False,
         )
     return (
-        "整局系统性%s（整局偏移 %+.1fms），可以考虑调 offset（调整完记得再打别的图试试）。" % (direction, d),
+        "整局系统性%s（整局偏移 %+.1fms），建议按下方偏移建议校准后再打别的图复核。" % (direction, d),
         True,
     )
 
@@ -174,7 +201,8 @@ def _section_sentence(sections: list[dict]) -> tuple[str, dict | None]:
         return ("", None)
     best = max(sections, key=lambda s: s["acc"])
     worst = min(sections, key=lambda s: s["acc"])
-    if best is worst or abs(best["acc"] - worst["acc"]) < 0.2:
+    # 落差不到 1 个百分点属于正常随机波动（如 100.0% vs 99.7%），不硬凑一段
+    if best is worst or abs(best["acc"] - worst["acc"]) < 1.0:
         return ("", None)
     names = {0: "前段", 1: "中段", 2: "后段"}
 
@@ -208,7 +236,11 @@ def _hand_sentence(columns: list[dict]) -> tuple[str, str]:
     rmean = (sum(rd) / len(rd)) if rd else 0.0
     if abs(la - ra) < 0.02 and abs(lmean - rmean) < 3:
         return ("左右手表现基本对称。", "")
-    weak = "右手" if ra > la or rmean > lmean else "左手"
+    # 优先以失误率差距定弱侧，失误率接近时才看偏差中位，避免「左手失误多却判右手弱」
+    if abs(la - ra) >= 0.02:
+        weak = "右手" if ra > la else "左手"
+    else:
+        weak = "右手" if rmean > lmean else "左手"
     text = "左右手不对称：左手失误率 %.1f%%、右手 %.1f%%（偏差中位 %.1f / %.1f ms），%s偏弱。" % (
         la * 100,
         ra * 100,
@@ -352,10 +384,9 @@ def _density_advice(payload: dict, rates: list[float] | None = None) -> dict | N
             "这一段" if split["segmentCount"] <= 1 else "这几段",
         ),
         "body": (
-            "本图内 %g NPS 以上失误率 %.1f%%，以下只有 %.1f%%。"
-            "超过这个密度的段落有 %d 处（%s%s），按 %s× 只循环这几段："
-            "每段连着 3 次失误不超过 3 个再回原速；整图暂时不用刷。"
-            % (split["threshold"], split["highRate"] * 100, split["lowRate"] * 100,
+            "本图内超过 %g NPS 的段落共 %d 处（%s%s），按 %s× 只循环这几段："
+            "每段连着 3 次失误不超过 3 个再回原速，整图暂时不用刷。"
+            % (split["threshold"],
                split["segmentCount"],
                "、".join("%s–%s" % (_fmt_mmss(a), _fmt_mmss(b)) for a, b in sorted(segs)), more,
                _rates_text(rates))
@@ -388,9 +419,16 @@ def _best_fast_bin(payload: dict) -> dict | None:
     return good[0] if good else None
 
 
-def _worst_error_cluster(payload: dict, window_ms: float = 2000) -> tuple | None:
-    """最密集的失误簇：（个数, 起始 ms, 结束 ms）。不足 3 个连发不算簇。"""
-    ts = sorted(e["t"] for e in payload.get("errors", []) if isinstance(e.get("t"), (int, float)))
+def _worst_error_cluster(payload: dict, window_ms: float = 2000,
+                         category: str | None = None) -> tuple | None:
+    """最密集的失误簇：（个数, 起始 ms, 结束 ms）。不足 3 个连发不算簇。
+
+    传 category 时只统计该类别的失误，避免把能力崩盘段错指成「走神集中处」。
+    """
+    errs = payload.get("errors", [])
+    if category:
+        errs = [e for e in errs if e.get("category") == category]
+    ts = sorted(e["t"] for e in errs if isinstance(e.get("t"), (int, float)))
     if len(ts) < 3:
         return None
     j = 0
@@ -406,26 +444,35 @@ def _worst_error_cluster(payload: dict, window_ms: float = 2000) -> tuple | None
     return best
 
 
-def _worst_column(payload: dict) -> dict | None:
-    """失误率明显偏高的那一列（左右手不对称的落点）。差距不到 2 个百分点不算。"""
-    cols = [c for c in payload.get("columnStats", []) if c.get("notes", 0) >= 8]
+def _worst_column(payload: dict, side: str = "") -> dict | None:
+    """失误率明显偏高的那一列（左右手不对称的落点）。差距不到 2 个百分点不算。
+
+    指定 side（"左手" / "右手"）时只在该侧列中找最差列，避免出现「补右手（第 1 列最明显）」。
+    """
+    all_cols = payload.get("columnStats", [])
+    cols = [c for c in all_cols if c.get("notes", 0) >= 8]
     if len(cols) < 2:
         return None
-    worst = max(cols, key=lambda c: _f(c.get("errorRate")))
     best = min(cols, key=lambda c: _f(c.get("errorRate")))
+    pool = cols
+    if side in ("左手", "右手") and len(all_cols) >= 4:
+        half = len(all_cols) // 2
+        side_cols = [c for c in (all_cols[:half] if side == "左手" else all_cols[half:]) if c.get("notes", 0) >= 8]
+        if side_cols:
+            pool = side_cols
+    worst = max(pool, key=lambda c: _f(c.get("errorRate")))
     if worst is best or _f(worst.get("errorRate")) - _f(best.get("errorRate")) < 0.02:
         return None
     return worst
 
 
-# 准确率分档文案（亮点侧）。90% 以下不再是亮点，反过来要提醒难度超纲。
+# 准确率分档文案（亮点侧）。93% 以下不再当亮点，90~93% 归入短板。
 _ACC_TIERS = [
     (99.5, "准确率（v1）%.2f%%，几乎到顶，剩的都是细节问题。"),
     (99.0, "准确率（v1）%.2f%%，这一局打得很干净。"),
     (97.0, "准确率（v1）%.2f%%，稳定度在这张图上已经够看。"),
     (95.0, "准确率（v1）%.2f%%，骨架没问题，掉分集中在少数难点上。"),
-    (93.0, "准确率（v1）%.2f%%，能完整打下来，还有明确的提升空间。"),
-    (90.0, "准确率（v1）%.2f%%，需要提升的部分较多。"),
+    (93.0, "准确率（v1）%.2f%%，能完整打下来，基本骨架已经成型。"),
 ]
 
 
@@ -468,6 +515,26 @@ def _advice_faster(rates: list[float], acc_v1: float) -> dict:
     }
 
 
+def _offset_advice_item(median_delta: float) -> dict:
+    """统一的偏移校准建议。
+
+    osu! 里 Universal Offset 与 Local Offset 符号相反：
+      * 打晚（+ms）→ Universal Offset 往负（-）调（若调单图 Local Offset 则往正调）；
+      * 打早（-ms）→ Universal Offset 往正（+）调（若调单图 Local Offset 则往负调）。
+    """
+    direction = "偏晚" if median_delta > 0 else "偏早"
+    uni_sign = "负" if median_delta > 0 else "正"
+    mag = abs(median_delta)
+    return {
+        "tag": "rhythm",
+        "title": "把 universal offset 往%s校 %.0fms" % (uni_sign, mag),
+        "body": "整局%s %.1fms 且方向一致，这是判定时机没对齐而不是手抖。"
+        "在 osu! 里把 universal offset 往%s调 %.0fms 左右（如只改单图本地偏移则方向相反），"
+        "再用另一张 2 分钟短图复核——别只凭这一张图就定，确认别的图没有更偏再留着。"
+        % (direction, mag, uni_sign, mag),
+    }
+
+
 def _advice_rhythm(payload: dict, share: float) -> dict | None:
     """节奏类建议：偏得多才谈 offset，偏得少只谈跟拍。"""
     if share < 0.25:
@@ -475,24 +542,12 @@ def _advice_rhythm(payload: dict, share: float) -> dict | None:
     median_delta = _f(payload.get("summary", {}).get("medianDelta"))
     direction = "偏晚" if median_delta > 0 else "偏早"
     if abs(median_delta) >= MIN_OFFSET_ADVICE_MS:
-        return {
-            "tag": "rhythm",
-            "title": "把 offset 校掉 %.0fms" % abs(median_delta),
-            "body": "整局%s %.1fms 且换密度也不改方向，这是判定时机没对齐而不是手抖。"
-            "在 osu! 里把 universal offset 往%s调 %.0fms 左右，再用另一张 2 分钟短图复核——"
-            "**别只凭这一张图就定**，改完打别的图要确认没有更偏。"
-            % (
-                direction,
-                abs(median_delta),
-                "正" if median_delta > 0 else "负",
-                abs(median_delta),
-            ),
-        }
+        return _offset_advice_item(median_delta)
     ur = _f(payload.get("summary", {}).get("ur"))
     return {
         "tag": "rhythm",
         "title": "跟拍子练，别动 offset",
-        "body": "整局%s %.1fms，方向一致但幅度只有个位数——一张图不足以判定是延迟问题，"
+        "body": "整局%s %.1fms，方向一致但幅度不大——单凭一张图不足以判定是延迟问题，"
         "这时候改 offset 很可能让别的图更偏。更稳的做法是开 hitsound 或跟节拍器打一段慢速同图，"
         "把「每次击打落在同一个偏移」这件事做出来（当前 UR %.0f）。"
         % (direction, abs(median_delta), ur),
@@ -500,26 +555,28 @@ def _advice_rhythm(payload: dict, share: float) -> dict | None:
 
 
 def _advice_distraction(payload: dict, share: float) -> dict | None:
-    """分神类建议：能定位到具体那一簇就点名，定位不到才给通用建议。"""
+    """分神类建议：只从分神类失误里找聚集簇，找不到就给通用专注建议。"""
     if share < 0.25:
         return None
-    cluster = _worst_error_cluster(payload)
+    cluster = _worst_error_cluster(payload, category="distraction")
     if cluster is None:
         return {
             "tag": "distraction",
             "title": "缩短单次练习时长",
-            "body": "失误成簇、且伴随手停下来的空白，说明注意力在掉。改成「每轮 2~3 分钟 + 30 秒休息」，"
+            "body": "分神失误往往在专注力松懈时出现。改成「每轮 2~3 分钟 + 30 秒休息」，"
             "比一口气刷 10 分钟更有效。",
         }
+    span_sec = round((cluster[2] - cluster[1]) / 1000.0)
+    span_text = "不到 1 秒" if span_sec < 1 else ("%d 秒" % span_sec)
     return {
         "tag": "distraction",
         "title": "走神集中在 %s 前后" % _fmt_mmss(cluster[1]),
-        "body": "失误最密的一簇在 %s–%s（%d 秒内连着错 %d 个），其余时间手是稳的。"
-        "把练习拆成「每轮 2~3 分钟 + 30 秒休息」，并留意 %s 附近是不是难度跳变/读谱压力点——那里最容易掉线。"
+        "body": "分神最密的一簇在 %s–%s（%s内连着错 %d 个），其余时间手是稳的。"
+        "把练习拆成「每轮 2~3 分钟 + 30 秒休息」，并留意 %s 附近是不是读谱/节奏跳变点——那里最容易掉线。"
         % (
             _fmt_mmss(cluster[1]),
             _fmt_mmss(cluster[2]),
-            round((cluster[2] - cluster[1]) / 1000),
+            span_text,
             cluster[0],
             _fmt_mmss(cluster[1]),
         ),
@@ -544,43 +601,36 @@ def _category_narrative(payload: dict, dan_value: float | None = None,
                         acc_v1: float | None = None) -> tuple[str, str, list[dict]]:
     cats = payload.get("categories", {})
     counts = cats.get("counts", {})
-    total = max(1, cats.get("total", 0))
+    total = int(cats.get("total") or 0)
     label = CATEGORY_LABEL
     if not total or sum(counts.values()) == 0:
-        return ("这一局几乎没有失误，不需要归因。", "", [])
+        return ("这一局零瑕疵，不需要做失误拆解。", "", [])
     ranked = sorted(counts.items(), key=lambda kv: -kv[1])
-    main, _main_n = ranked[0]
-    text = "把 %d 个失误拆开看：%s %d 个（%.0f%%）、%s %d 个、%s %d 个、%s %d 个。" % (
-        total,
-        label["ability"],
-        counts.get("ability", 0),
-        counts.get("ability", 0) / total * 100,
-        label["rhythm"],
-        counts.get("rhythm", 0),
-        label["distraction"],
-        counts.get("distraction", 0),
-        label["slip"],
-        counts.get("slip", 0),
-    )
+    main, main_n = ranked[0]
+    fast = acc_v1 is not None and float(acc_v1) >= FAST_ACC
+
+    # 不再把右侧甜甜圈卡片的四类 0/1 计数完整抄一遍，只点出主要非零构成
+    nonzero = [
+        "%s %d 个（%.0f%%）" % (label[k], n, n / total * 100)
+        for k, n in ranked if n > 0
+    ]
+    if fast or total < 10:
+        text = "全曲共 %d 个瑕疵，以%s为主，整体已经在你的掌控范围内。" % (
+            total, label[main],
+        )
+        detail = ""
+        advice = ([_advice_faster(_practice_rates(payload, dan_value, acc_v1), float(acc_v1))]
+                  if fast else [])
+        return (text, detail, advice)
+
+    text = "本局 %d 个失误主要集中在：%s。" % (total, "、".join(nonzero[:3]))
     detail = {
-        "ability": "主要卡在速度上：失误集中在密度高、要求快的地方，同一类片段反复掉分。",
-        "rhythm": "主要是节奏对不齐：误差方向一致地偏，换到密度不同的地方也还是偏，属于「拍子没咬住」而不是手不稳。",
-        "distraction": "主要是注意力掉线：失误成簇出现、前后都正常，还伴随几次手停下来的空白。",
-        "slip": "主要是随机失手：这些失误彼此孤立、幅度不大、方向和难度上都看不出系统性——"
-                "不是能力不够，也不是拍子没咬住，更像是手感/注意力的一次短暂抖动。",
+        "ability": "主要卡在速度与衔接上：失误集中在高密或难键型段落，同一类片段反复掉分。",
+        "rhythm": "主要是节奏对不齐：误差方向一致地偏，换到不同密度也还是偏，属于「拍子没咬住」而不是手不稳。",
+        "distraction": "主要是注意力掉线：失误集中在少数断片/停顿点，其余段落手其实是稳的。",
+        "slip": "主要是零星随机失手：失误彼此孤立、幅度不大，没有明显的速度墙或系统性偏移。",
     }[main]
 
-    if acc_v1 is not None and float(acc_v1) >= FAST_ACC:
-        # 98.5% 以上不再谈降速：给提速建议，不再按失误类别拆
-        return (text, detail, [_advice_faster(_practice_rates(payload, dan_value, acc_v1), float(acc_v1))])
-
-    if total < 10:
-        # 失误个位数时给「专项建议」等于瞎指方向：样本太小，占比一两条就跳到 25%
-        return (text, detail, [])
-
-    # 建议必须带上「这份回放里的具体数字」，否则就是放在谁的报告里都成立的空话。
-    # 注意：一律不提 NPS —— 同样的 NPS、键型不同难度可以差一大截，
-    # 按 NPS 给建议等于用错尺子。要说「练什么」就按 pattern 和具体片段说。
     advice = [
         a
         for a in (
@@ -628,30 +678,37 @@ class _Draft:
         return _practice_rates(self.payload, self.dan_value, self.acc_v1)
 
     # 1) 准度与稳定性
-    #    「准确率」标明 v1 口径（旁边还有 ScoreV2 的准确率，不标容易被当成同一个数）
     def add_accuracy(self) -> None:
         s = self.payload.get("summary", {})
         bm = self.payload.get("beatmap", {})
-        self.paragraphs.append(
-            "这张谱的「%s」难度，你打出了 %.2f%% 的准确率（按%s方式计算）、UR %.0f。"
-            "击打偏差中位 %.1fms，离散程度属于「%s」。"
-            % (bm.get("difficulty", "?"), self.acc, self.judge_mode, self.ur,
-               _f(s.get("absMedian")), _stability_word(self.ur))
-        )
+        # 顶部副标题与五张大号徽章已经列了准确率 / UR / 击打偏差，正文不再复读数字，只点明口径与定性结论
         bias_text, _ = _bias_sentence(self.median_delta)
-        self.paragraphs.append(bias_text)
+        diff_name = bm.get("difficulty", "?")
+        if self.ur > 0:
+            lead = "按 %s 口径统计，本局「%s」击打离散程度属于「%s」。" % (
+                self.judge_mode, diff_name, _stability_word(self.ur),
+            )
+        else:
+            lead = "按 %s 口径统计，本局「%s」已完成分析。" % (self.judge_mode, diff_name)
+        self.paragraphs.append(lead + (bias_text if bias_text else ""))
 
-        # 条件放宽到「说得出口就写」，别让这一栏常年只有一条破折号
         notes_total = max(1, _f(bm.get("notes"), 1))
         # V2 / Classic 的长条头尾各算一次连击，分母也得跟着换，
         # 否则面图上会写出"占全部物件的 135%"。V1 按物件，分母就是物件数。
         v2_mode = self.judge_mode in ("v2", "classic")
-        combo_base = max(1, int(_f(s.get("v2Judgements"), 0))) if v2_mode else notes_total
-        combo_unit = "判定" if v2_mode else "物件"
+        combo_base = _f(s.get("comboUnits")) or (
+            max(1, int(_f(s.get("v2Judgements"), 0))) if v2_mode else notes_total)
+        combo_unit = "判定" if v2_mode else "连击点"
         max_combo = _f(s.get("maxCombo"))
+        total_breaks = int(_f(s.get("comboBreaks"))) or len(self.payload.get("comboBreaks", []))
         acc_strength = _acc_strength(self.acc, self.judge_mode)
         if acc_strength:
             self.strengths.append(acc_strength)
+        elif self.acc >= 90.0:
+            # 90~93% 归入短板，不再放进「亮点」栏
+            self.weaknesses.append(
+                "准确率（%s）%.2f%%，能完整打完但掉准较多，稳定性还不够。" % (self.judge_mode, self.acc)
+            )
         else:
             # 90% 以下不再是亮点：这张图对他来说是超纲的，硬刷只会固化错误手感
             self.weaknesses.append(
@@ -660,11 +717,13 @@ class _Draft:
             )
         if self.ur and self.ur < 110:
             self.strengths.append("稳定性好（UR %.0f），说明手指控制已经成型。" % self.ur)
-        if abs(self.median_delta) < 5 and (self.ur > 0 or self.acc > 0):
+        # 与 _bias_sentence 的 4ms 分界对齐，杜绝 4.0~4.9ms 一边说略微偏早一边说咬得准
+        if abs(self.median_delta) < 4.0 and (self.ur > 0 or self.acc > 0):
             self.strengths.append("拍子咬得准（整局偏移 %+.1fms），节奏骨架没有问题。" % self.median_delta)
-        if max_combo / combo_base >= 0.7:
+        # 全连时由 add_combo 写「全程没有断连」，这里不再重复「占 100%，中途基本没崩」
+        if total_breaks > 0 and max_combo / combo_base >= 0.7:
             self.strengths.append(
-                "最长连击 %d（占全部%s的 %.0f%%），中途基本没崩。"
+                "最长连击 %d（占全部%s的 %.0f%%），大部分段落衔接很稳。"
                 % (int(max_combo), combo_unit, min(100.0, max_combo / combo_base * 100))
             )
         fast_bin = _best_fast_bin(self.payload)
@@ -742,38 +801,40 @@ class _Draft:
     # 4) 左右手
     def add_hands(self) -> None:
         hand_text, weak_hand = _hand_sentence(self.payload.get("columnStats", []))
-        if hand_text:
-            self.paragraphs.append(hand_text)
         if not weak_hand:
-            # 对称本身就是亮点
+            # 对称只进亮点栏，不在正文和亮点里重复写两遍
             if hand_text == "左右手表现基本对称。":
                 self.strengths.append("左右手表现基本对称，没有明显的弱侧。")
             return
-        col = _worst_column(self.payload)
+        if hand_text:
+            self.paragraphs.append(hand_text)
+        col = _worst_column(self.payload, side=weak_hand)
         if col is not None:
             self.weaknesses.append(
                 "第 %d 列失误率 %.1f%%，可能由于该轨难度较大，也可能这是你的薄弱侧。"
                 % (col["column"] + 1, _f(col.get("errorRate")) * 100)
             )
-            self.advice.append(
-                {
-                    "tag": "ability",
-                    "title": "补%s（第 %d 列最明显）" % (weak_hand, col["column"] + 1),
-                    "body": "第 %d 列失误率 %.1f%%，明显高于其它列。找一张以%s为主的连打练习图，"
-                    "先慢速把节奏走对，再逐档提速；也可以只练这一侧的交替片段。"
-                    % (col["column"] + 1, _f(col.get("errorRate")) * 100, weak_hand),
-                }
-            )
+            if not self.fast_mode:
+                self.advice.append(
+                    {
+                        "tag": "ability",
+                        "title": "补%s（第 %d 列最明显）" % (weak_hand, col["column"] + 1),
+                        "body": "第 %d 列失误率 %.1f%%，明显高于其它列。找一张以%s为主的连打练习图，"
+                        "先慢速把节奏走对，再逐档提速；也可以只练这一侧的交替片段。"
+                        % (col["column"] + 1, _f(col.get("errorRate")) * 100, weak_hand),
+                    }
+                )
         else:
             self.weaknesses.append("%s相对偏弱，快速连打时容易先崩。" % weak_hand)
-            self.advice.append(
-                {
-                    "tag": "ability",
-                    "title": "补%s" % weak_hand,
-                    "body": "找一张以%s为主的连打练习图，先慢速把节奏走对，再逐档提速；也可以只练这一侧的交替片段。"
-                    % weak_hand,
-                }
-            )
+            if not self.fast_mode:
+                self.advice.append(
+                    {
+                        "tag": "ability",
+                        "title": "补%s" % weak_hand,
+                        "body": "找一张以%s为主的连打练习图，先慢速把节奏走对，再逐档提速；也可以只练这一侧的交替片段。"
+                        % weak_hand,
+                    }
+                )
 
     # 5) pattern
     def add_pattern(self) -> None:
@@ -782,6 +843,9 @@ class _Draft:
             return
         self.paragraphs.append(pat_text)
         self.weaknesses.append("「%s」是你目前最吃亏的键型。" % worst_pat)
+        if self.fast_mode:
+            # 提速模式下不再往主建议下面挂降速专项练习，避免自相矛盾
+            return
         # 键型名与 osu!mania 的通用叫法一致（映射见 patterns.PATTERN_LABEL），练法也按这个分
         # 键名统一用英文（与 patterns.PATTERN_LABEL 一致）；解释仍用中文
         drills = {
@@ -822,32 +886,28 @@ class _Draft:
     # 7) 组合断点
     def add_combo(self) -> None:
         breaks = self.payload.get("comboBreaks", [])
-        if not breaks:
+        total = int((self.payload.get("summary") or {}).get("comboBreaks") or 0) or len(breaks)
+        if not total:
             self.strengths.append("全程没有断连。")
+            return
+        if not breaks:
+            self.paragraphs.append("全曲断了 %d 次。" % total)
             return
         first = breaks[0]
         self.paragraphs.append(
             "全曲断了 %d 次，第一次断在 %d:%02d（第 %d 列）。"
-            % (len(breaks), int(first["t"] // 60000), int(first["t"] % 60000 // 1000), first["column"] + 1)
+            % (total, int(first["t"] // 60000), int(first["t"] % 60000 // 1000), first["column"] + 1)
         )
 
     # 8) 偏移建议
     def add_offset_advice(self) -> None:
         if not self.has_bias:
             return
-        # 节奏类建议里若已经在说 offset，会跟这条重复——偏移本身成立时只留这条更具体的
+        # 统一用带正确方向与幅度的 _offset_advice_item，避免把具体建议覆盖成空泛的「微调」
         self.advice = [
             a for a in self.advice if not (a.get("tag") == "rhythm" and "universal offset" in a.get("body", ""))
         ]
-        self.advice.insert(
-            0,
-            {
-                "tag": "rhythm",
-                "title": "先校一遍偏移",
-                "body": "整局偏移 %.1fms 且方向一致，先在 osu! 里用 universal offset 微调（或打一张短图确认手感），"
-                "比硬练更省时间。" % self.median_delta,
-            },
-        )
+        self.advice.insert(0, _offset_advice_item(self.median_delta))
 
 
 # 一句话结论按"占比最高的那类失误"给，四类各一句；顶部的徽章也在这里拼。
@@ -858,14 +918,24 @@ _HEADLINES = {
     "slip": "手是稳的，掉的是零星几下",
 }
 
+_CLEAN_HEADLINES = {
+    "ability": "这一局很稳，速度还有余量",
+    "rhythm": "这一局很稳，微调一下偏移还能更准",
+    "distraction": "这一局整体很稳，只剩几处短暂走神",
+    "slip": "这一局很干净，只有零星小手滑",
+}
 
-def _headline(grade: str, counts: dict) -> str:
-    """一句话结论。S / A+ 时同一句话要换个说法：这时候说"天花板"是自相矛盾的。"""
+
+def _headline(grade: str, counts: dict, acc: float = 0.0, total_flaws: int | None = None) -> str:
+    """一句话结论：高准度局单独走干净话术表，杜绝字符串替换拼出前后矛盾的句子。"""
+    if total_flaws == 0 or grade in ("SS", "SSH"):
+        return "全程零失误，彻底拿捏这张图"
     main_cat = max(counts.items(), key=lambda kv: kv[1])[0] if counts else "ability"
-    headline = _HEADLINES[main_cat]
-    if grade in ("S", "A+"):
-        headline = "这一局很干净，" + headline.replace("是当前的天花板", "还有余量")
-    return headline
+    if acc >= 99.5:
+        return "这一局非常干净，细节几乎拉满"
+    if acc >= FAST_ACC:
+        return _CLEAN_HEADLINES.get(main_cat, "这一局很稳，速度还有余量")
+    return _HEADLINES.get(main_cat, _HEADLINES["ability"])
 
 
 def _badges(acc: float, ur: float, abs_median: float, max_combo, tag: str) -> list[dict]:
@@ -882,8 +952,7 @@ def _badges(acc: float, ur: float, abs_median: float, max_combo, tag: str) -> li
         {"key": "acc", "label": "准确率 (%s)" % tag, "value": "%.2f%%" % acc},
         {"key": "ur", "label": "UR", "value": "%.0f" % ur},
         {"key": "bias", "label": "击打偏差", "value": "%.1fms" % abs_median},
-        # V1 按物件计，面图上注定低于结算屏（那边头尾都算），标出口径免得被当成算错
-        {"key": "combo", "label": "最大连击" + ("（按物件）" if tag == "v1" else ""), "value": str(max_combo)},
+        {"key": "combo", "label": "最大连击" + ("（含长条连击点）" if tag == "v1" else ""), "value": str(max_combo)},
     ]
 
 
@@ -969,7 +1038,7 @@ def _finalize_advice(items: list[dict], share: dict, limit: int = 3) -> list[dic
 def _mastery_tips(acc: float, ur: float) -> list[dict] | None:
     """99% 以上：这张图已经压不住他，返回 None 表示这一档不适用。
 
-    打穿了就别再劝人练基础，直接推去更难的图。
+    打穿了就别再劝人练基础，直接推去更难的图，两条建议各说一件事、不车轱辘重复。
     """
     if acc < 99.0:
         return None
@@ -977,13 +1046,13 @@ def _mastery_tips(acc: float, ur: float) -> list[dict] | None:
         {
             "tag": "ability",
             "title": "这张图可以放掉了",
-            "body": "准确率 %.2f%%、UR %.0f，这一档已经没有能练的东西。下一局直接去试高两档的图，"
-                    "打不动就退一档，来回试几次比在这张图上刷分有用。" % (acc, ur),
+            "body": "准确率 %.2f%%、UR %.0f，这一档已经没有能练的东西。去试更高一两档的新图，"
+                    "打不动再退回来，比在已打穿的图上反复刷分更有效。" % (acc, ur),
         },
         {
             "tag": "ability",
-            "title": "换图时把段位拨高两档",
-            "body": "「随机找图」里把段位调到你这一局再往上两档，一次取五张，挑最顺手的那张打。",
+            "title": "在「随机找图」里挑顺手的新谱",
+            "body": "打开左侧「随机找图」，一次抽几张不同键型的谱试手，把目标定在能打到 95%~97% 的区间。",
         },
     ]
 
@@ -1147,13 +1216,12 @@ def _simple_notes(acc: float, ur: float, median_delta: float,
 def _build_simple(payload: dict, acc: float, ur: float, median_delta: float) -> dict:
     """Intro 1 ~ Reform 3 的简易报告：数据、亮点与短板、几条建议，其余一概不给。"""
     s = payload.get("summary", {})
-    grade, grade_desc = _grade(acc, ur, _f(s.get("errorRate")))
+    grade, grade_desc = _grade(acc, ur, _f(s.get("errorRate")), s)
     strengths, weaknesses = _simple_notes(acc, ur, median_delta, payload)
     # 满分或接近满分的局，标题还写「先把节奏练出来」就是睁眼说瞎话
     if acc >= 99.0:
         headline = "这张图已经在你能力之下"
-        lead = ("这一局几乎没有失误，说明这张图的难度压不住你。数据都留着，方便以后回头看；"
-                "下一步直接去试高两档的图，打不动就退一档。")
+        lead = "这一局几乎没有失误，当前难度已经压不住你；数据已留档，直接按下方建议换更难的谱即可。"
     else:
         headline = "先把节奏和键位练出来"
         lead = ("这张图还在入门段位，报告只保留数据、亮点与短板、推荐曲目和几条基础建议。"
@@ -1217,19 +1285,24 @@ def build_evaluation(payload: dict, dan_value: float | None = None) -> dict:
             {
                 "tag": "ability",
                 "title": "往上加一档难度",
-                "body": "这一档已经很稳了，可以去试难度高一点的图；把「稳定」和「上限」分开练。",
+                "body": "这一档已经很稳了，可以去试更高一档的新谱（或提速 1.05×）检验自己的上限。",
             }
         )
 
-    grade, grade_desc = _grade(acc, ur, _f(s.get("errorRate")))
-    cats = payload.get("categories", {}).get("counts", {})
-    share = payload.get("categories", {}).get("share", {})
+    if not draft.weaknesses:
+        draft.weaknesses.append("这一局没有明显短板，可以试更高一档或提速检验上限。")
+
+    grade, grade_desc = _grade(acc, ur, _f(s.get("errorRate")), s)
+    cats_obj = payload.get("categories", {})
+    cats = cats_obj.get("counts", {})
+    total_flaws = cats_obj.get("total")
+    share = cats_obj.get("share", {})
     advice = _finalize_advice(advice, share)
 
     return {
         "grade": grade,
         "gradeDesc": grade_desc,
-        "headline": _headline(grade, cats),
+        "headline": _headline(grade, cats, acc=acc, total_flaws=total_flaws),
         "paragraphs": [p for p in draft.paragraphs if p],
         "strengths": draft.strengths[:5],
         "weaknesses": draft.weaknesses[:4],
