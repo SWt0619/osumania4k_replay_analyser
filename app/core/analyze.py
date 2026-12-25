@@ -5,20 +5,20 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
+import sqlite3
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from types import SimpleNamespace
 
 from . import anchor, attribution, dan, history, msd, patterns, report
 from .beatmap import JUDGEMENT_LABEL, Beatmap, lazer_windows, long_path, parse_osu_file
 from .library import get_library
-from . import lazer_engine
+from . import lazer_engine, scoring
 from .match import (
     V1_WEIGHTS,
     V2_ACC_VALUE,
@@ -27,9 +27,6 @@ from .match import (
     infer_random_order,
     match_replay,
     match_replay_frames,
-    _scaled_windows,
-    max_combo_from,
-    v1_weight,
 )
 from .metrics import histogram, median, percentile, stdev, unstable_rate
 from .osr import (LAZER_VERSION, MOD_MR, MOD_RANDOM, Replay, detect_judge_mode, extract_events,
@@ -38,16 +35,6 @@ from ..version import __version__
 
 JUDGEMENT_CODE = {"perfect": 0, "great": 1, "good": 2, "ok": 3, "meh": 4, "miss": 5}
 
-
-def _weight(note, mode: str = "v1") -> float:
-    """当前口径下一击在准确率里的权重（0..1）。
-
-    V1 用官方 ScoreV1 权重（MAX 与 300 同权）；V2 用判定分 ÷ 305，
-    所以 V2 下只有全 MAX 才是 100%。分开写是为了时间轴、分段、总评都用同一把尺子。
-    """
-    if mode in ("v2", "classic"):
-        return V2_ACC_VALUE.get(note.judged(mode), 0) / 305.0
-    return v1_weight(note)
 
 # 时间轴分段：每段目标约 6 个音符（按密度反推时长），并夹在 250ms~2000ms 之间。
 # 固定 2 秒一段的话，慢歌上粗糙到看不出起伏、12 NPS 上又会把 24 个音压成一个点。
@@ -83,8 +70,12 @@ def unsupported_keys_message(beatmap: Beatmap) -> str:
 
 def ensure_supported(beatmap: Beatmap) -> None:
     """挡住 4K 以外的谱面。所有导入路径最终都经过这里。"""
+    if str(beatmap.general.get("Mode", "")).strip() != "3":
+        raise AnalyzeError("只支持原生 osu!mania 4K 谱面，请确认 [General] 中的 Mode 为 3。")
     if beatmap.keys != SUPPORTED_KEYS:
         raise AnalyzeError(unsupported_keys_message(beatmap))
+    if beatmap.circle_size != SUPPORTED_KEYS:
+        raise AnalyzeError("4K 谱面需要有效的 CircleSize:4，请检查谱面难度设置。")
 
 
 # 上一次"找不到谱面"时强制重扫的时间。用户连点几次导入时，
@@ -95,7 +86,7 @@ _FORCE_SCAN_GAP = 10.0
 
 def _find_beatmap(replay: Replay, beatmap_path: str | None, songs_root: str | None) -> tuple[Beatmap, str]:
     if beatmap_path:
-        if not os.path.isfile(beatmap_path):
+        if not os.path.isfile(long_path(beatmap_path)):
             raise AnalyzeError("指定的谱面文件不存在：%s" % beatmap_path)
         return parse_osu_file(beatmap_path), "manual"
 
@@ -124,7 +115,18 @@ def _find_beatmap(replay: Replay, beatmap_path: str | None, songs_root: str | No
             "曲库里没有 MD5 为 %s 的谱面（已重新扫描过曲库，可能确实没下载这张图）。"
             "请手动选择对应的 .osu 文件。" % replay.beatmap_md5
         )
-    return parse_osu_file(entry.path), "auto"
+    # 处理读取前文件被移动或原地替换的情况。
+    for attempt in range(2):
+        if entry is not None:
+            try:
+                candidate = parse_osu_file(entry.path)
+                if candidate.identity(replay.beatmap_md5) in ("raw", "lineEndings"):
+                    return candidate, "auto"
+            except OSError:
+                pass
+        if not attempt:
+            entry = get_library(songs_root, force=True).find(replay.beatmap_md5)
+    raise AnalyzeError("曲库中原有谱面已变动，找不到对应版本，请重新指定 .osu 文件。")
 
 
 def _pick_bucket_ms(notes) -> float:
@@ -175,12 +177,15 @@ def _ur_from_sums(n: int, s: float, q: float) -> float:
 
 
 def _nps_series(notes, t0: float, t1: float, window_ms: float = NPS_WINDOW_MS) -> dict:
-    """NPS 曲线：固定 2 秒一格，与准确率/UR 的自适应分段彻底分开。
+    """NPS 曲线：默认固定 2 秒一格，与准确率/UR 的自适应分段彻底分开。
 
     准确率那条线要按"每桶约 6 个音"切才灵敏；但 NPS 是密度，采样频率一变，
     同一条曲线就会在快歌上满是尖刺、慢歌上糊成一片。两者各按各的频率采样。
+    遇到异常超长时间跨度时按上限拉宽窗口，防止申请数千万个桶导致内存耗尽。
     """
     span = max(1.0, t1 - t0)
+    if span / window_ms > TIMELINE_MAX_BUCKETS:
+        window_ms = math.ceil(span / TIMELINE_MAX_BUCKETS / 100.0) * 100.0
     n = max(1, int(span // window_ms) + 1)
     counts = [0] * n
     for item in notes:
@@ -194,48 +199,47 @@ def _nps_series(notes, t0: float, t1: float, window_ms: float = NPS_WINDOW_MS) -
     }
 
 
-def _timeline_span(match: MatchResult, bucket_ms: float | None) -> tuple[float, float, float, int]:
+def _timeline_span(match: MatchResult, bucket_ms: float | None, mode: str = "v1") -> tuple[float, float, float, int]:
     """确定时间轴的分段粒度与段数，返回 (t0, t1, bucket_ms, 段数)。
 
     段数超上限时把段拉长，而不是把尾巴截掉——截掉会让长图的末段从时间轴上消失。
     """
     notes = match.notes
     bucket_ms = bucket_ms or _pick_bucket_ms(notes)
-    t0 = min(0.0, notes[0].note_time)
-    t1 = notes[-1].note_time
+    events = match.events(mode)
+    t0 = min(0.0, notes[0].note_time, min((e.at for e in events), default=0))
+    t1 = max(match.beatmap.last_time, max((e.at for e in events), default=notes[-1].note_time))
     span = max(1.0, t1 - t0)
     if span / bucket_ms > TIMELINE_MAX_BUCKETS:
         bucket_ms = math.ceil(span / TIMELINE_MAX_BUCKETS / 50.0) * 50.0
     return t0, t1, bucket_ms, max(1, int(span // bucket_ms) + 1)
 
 
-def _units_of(note, mode: str) -> list[float]:
-    """这一击在准确率里占的几个"判定单位"（每个单位 0..1）。
+def _event_weight(e: scoring.Event, mode: str) -> float:
+    return V1_WEIGHTS[e.result] if mode == "v1" else V2_ACC_VALUE[e.result] / 305.0
 
-    V1 按物件算一次；V2 / Classic 的长条头尾各判一次，所以要给两个权重。
-    时间轴的累计准确率必须跟 `MatchResult.accuracy()` 用同一套单位，
-    否则长条一多，折线终点就和头部的准确率对不上——之前正是差在这里：
-    分子分母都按物件算，V2 下漏掉了 1734 个尾判，末端显示 94.24 而实际是 95.35。
-    """
-    if mode not in ("v2", "classic"):
-        return [v1_weight(note)]
-    if mode == "classic":
-        head, tail = note.head_judgement_classic, note.tail_judgement_classic
-    else:
-        head, tail = note.head_judgement, note.tail_judgement
-    out = [V2_ACC_VALUE.get(head, 0) / 305.0]
-    if note.is_hold:
-        out.append(V2_ACC_VALUE.get(tail or head, 0) / 305.0)
-    return out
+
+def _judgement_view(match: MatchResult, mode: str) -> MatchResult:
+    """错因、误差和分列以判定单位为准，谱面密度与键型继续按物件头统计。"""
+    view = match.for_mode(mode)
+    by_id = {n.obj_index: n for n in view.notes}
+    units = []
+    for e in view.events(mode):
+        if not e.result:
+            continue
+        obj = by_id[e.index]
+        n = replace(obj, note_time=e.target, head_time=obj.note_time, error_part=e.part,
+                    body_break=obj.body_break and e.part in ("hold", "tail"),
+                    press_time=None if e.part == "tail" else obj.press_time,
+                    delta=e.hit_delta, judgement_v2=e.result, judgement_classic=e.result)
+        units.append(n)
+    units.sort(key=lambda n: (n.note_time, n.column))
+    return replace(view, notes=units)
 
 
 @dataclass
 class _BucketAccum:
-    """逐桶的原始计数（还没折算成前端要的比例与累计量）。
-
-    七个列表必须一一对齐、按同样的下标读写：以前用 7 元组返回、靠位置解包，
-    多加一个统计量就要同时改签名、返回值和调用处三处，漏改只会静默错位。
-    """
+    """密度按物件，误差和准确率按实际判定。"""
 
     notes: list[int]
     errors: list[int]
@@ -245,10 +249,11 @@ class _BucketAccum:
     units: list[int]     # 判定单位数（分母）：V2 下长条算两个
     miss: list[int]
     breaks: list[int]
+    targets: list[int]
 
 
 def _accumulate_buckets(
-    notes, n_buckets: int, t0: float, bucket_ms: float, cat_by_note, mode: str = "v1"
+    match, n_buckets: int, t0: float, bucket_ms: float, cat_by_note, mode: str = "v1"
 ) -> _BucketAccum:
     """把每个物件投进它所属的桶，得到逐桶的原始计数（还不含累计量）。"""
     acc = _BucketAccum(
@@ -260,30 +265,34 @@ def _accumulate_buckets(
         units=[0] * n_buckets,
         miss=[0] * n_buckets,
         breaks=[0] * n_buckets,
+        targets=[0] * n_buckets,
     )
 
-    for n in notes:
-        idx = int((n.note_time - t0) // bucket_ms)
-        if idx < 0 or idx >= n_buckets:
+    def bucket(t):
+        return max(0, min(n_buckets - 1, int((t - t0) // bucket_ms)))
+
+    for n in match.notes:
+        acc.notes[bucket(n.note_time)] += 1
+    for e in match.events(mode):
+        pos = bucket(e.target)
+        if e.part == "break":
+            acc.breaks[pos] += 1
+        if not e.result:
             continue
-        acc.notes[idx] += 1
-        if n.is_error_for(mode):
-            acc.errors[idx] += 1
-        # 单独记「漏接」和「长条断连」：时间轴上只给这两类画节点，其余判定的点太密看不出东西
-        broken = n.body_break if mode in ("v2", "classic") else n.dropped
-        if n.is_hold and broken:
-            acc.breaks[idx] += 1
-        elif n.judged(mode) == "miss":
-            acc.miss[idx] += 1
+        acc.targets[pos] += 1
+        if e.result in ("ok", "meh", "miss"):
+            acc.errors[pos] += 1
+        if e.result == "miss":
+            acc.miss[pos] += 1
         if cat_by_note:
-            cat = cat_by_note.get(id(n))
-            if cat in ("ability", "rhythm", "distraction", "slip"):
-                acc.cats[idx][cat] += 1
-        if n.delta is not None:
-            acc.deltas[idx].append(n.delta)
-        for weight in _units_of(n, mode):
-            acc.v1[idx] += weight
-            acc.units[idx] += 1
+            cat = cat_by_note.get((e.index, e.part))
+            if cat in acc.cats[pos]:
+                acc.cats[pos][cat] += 1
+        idx = bucket(e.at)
+        if e.hit_delta is not None:
+            acc.deltas[idx].append(e.hit_delta)
+        acc.v1[idx] += _event_weight(e, mode)
+        acc.units[idx] += 1
     return acc
 
 
@@ -317,6 +326,7 @@ def _bucket_rows(
             {
                 "t": round(t0 + i * bucket_ms),
                 "notes": cnt,
+                "judgements": acc.units[i],
                 "errors": acc.errors[i],
                 "miss": acc.miss[i],
                 "breaks": acc.breaks[i],
@@ -334,7 +344,7 @@ def _bucket_rows(
                 # 每桶各算各的会让曲线一路锯齿；累计值才连贯，且最后一桶必然收敛到全局 acc。
                 "accV1": round(cum_w / cum_u * 100, 2) if cum_u else None,
                 # acc 保留给老数据：它是"1 − 严重失误率"（只数 100/50/漏接），对 200 不敏感
-                "acc": round((1 - acc.errors[i] / cnt) * 100, 1) if cnt else None,
+                "acc": round((1 - acc.errors[i] / acc.targets[i]) * 100, 1) if acc.targets[i] else None,
                 "cats": acc.cats[i],
                 "flaws": sum(acc.cats[i].values()),
             }
@@ -364,19 +374,17 @@ def _density_timeline(contexts, errors: list[dict], window_ms: int = 4000) -> li
         t = e.get("t")
         if not isinstance(t, (int, float)):
             continue
-        b = bins.get(int(t // window_ms))
-        if b is not None:
-            b["errors"] += 1
-    end = max(c.time for c in contexts)
+        idx = int(t // window_ms)
+        b = bins.setdefault(idx, {"t0": idx * window_ms, "notes": 0, "dens": 0.0, "errors": 0})
+        b["errors"] += 1
+    end = max(max(c.time, getattr(c, "hold_end", 0) or 0) for c in contexts)
     out = []
     for idx in sorted(bins):
         b = bins[idx]
-        if not b["notes"]:
-            continue
         out.append({
             "t0": b["t0"],
             "t1": round(min(end, b["t0"] + window_ms), 1),
-            "density": round(b["dens"] / b["notes"], 1),
+            "density": round(b["dens"] / max(1, b["notes"]), 1),
             "notes": b["notes"],
             "errors": b["errors"],
         })
@@ -396,14 +404,16 @@ def _timeline(match: MatchResult, bucket_ms: float | None = None, cat_by_note=No
             "buckets": [],
             "npsSeries": {"bucket": NPS_WINDOW_MS, "points": []},
         }
-    t0, t1, bucket_ms, n_buckets = _timeline_span(match, bucket_ms)
-    acc = _accumulate_buckets(notes, n_buckets, t0, bucket_ms, cat_by_note, mode)
+    t0, t1, bucket_ms, n_buckets = _timeline_span(match, bucket_ms, mode)
+    acc = _accumulate_buckets(match, n_buckets, t0, bucket_ms, cat_by_note, mode)
     buckets = _bucket_rows(acc, t0, bucket_ms, rate)
+    nps_t0 = min(0.0, notes[0].note_time)
+    nps_t1 = max(match.beatmap.last_time, notes[-1].note_time)
     return {
         "bucket": bucket_ms,
         "buckets": buckets,
-        # NPS 单独一条曲线（固定 2 秒），不跟上面的自适应分段走
-        "npsSeries": _nps_series(notes, t0, t1 + bucket_ms),
+        # NPS 单独一条曲线（固定 2 秒），只按谱面时间轴采样，不受异常回放事件时间戳拖偏
+        "npsSeries": _nps_series(notes, nps_t0, nps_t1 + NPS_WINDOW_MS),
     }
 
 
@@ -445,51 +455,28 @@ def _section_stats(match: MatchResult, rate: float = 1.0, parts: int = 3,
     notes = match.notes
     if not notes:
         return []
-    times = [n.note_time for n in notes]
-    t0, t1 = times[0], times[-1]
-    span = max(1.0, t1 - t0)
+    t0 = notes[0].note_time
+    span = max(1.0, match.beatmap.last_time - t0)
+    events = [e for e in match.events(mode) if e.result]
     out = []
     for i in range(parts):
         lo = t0 + span * i / parts
         hi = t0 + span * (i + 1) / parts
-        seg = [n for n in notes if lo <= n.note_time < hi or (i == parts - 1 and n.note_time == hi)]
+        def includes(t):
+            return lo <= t and (t < hi or i == parts - 1)
+        seg = [e for e in events if includes(e.target)]
         if not seg:
             continue
-        ds = [n.delta for n in seg if n.delta is not None]
-        errors = sum(1 for n in seg if n.is_error_for(mode))
-        # 漏接数和头部「MISS」一个口径：V1 一件算一次，V2 / Classic 长条头尾各算一次，
-        # 否则三段的 MISS 加起来对不上顶部总数。
-        if mode in ("v2", "classic"):
-            classic = mode == "classic"
-            miss = 0
-            for n in seg:
-                head = ((n.head_judgement_classic or n.judgement) if classic
-                        else (n.head_judgement or n.judgement))
-                tail = ((n.tail_judgement_classic if classic else n.tail_judgement) or head)
-                miss += 1 if head == "miss" else 0
-                if n.is_hold and tail == "miss":
-                    miss += 1
-        else:
-            miss = sum(1 for n in seg if n.judgement == "miss")
-        # 与顶部准确率、时间轴用同一把尺子：V2/Classic 的长条头尾各算一个判定单位。
-        # 早先这里一件算一份，面图上每段都会被压出几个百分点，凭空多出"这段明显跟不上"。
-        units = [u for n in seg for u in _units_of(n, mode)]
-        seg_acc = sum(units) / len(units) * 100.0 if units else 0.0
-        out.append(
-            {
-                "index": i,
-                "start": round(lo),
-                "end": round(hi),
-                "notes": len(seg),
-                "errors": errors,
-                "miss": miss,
-                "acc": round(seg_acc, 2),
-                "meanDelta": round(sum(ds) / len(ds), 2) if ds else None,
-                # 与时间轴/全局同一个口径：DT/HT 下 UR 要除以倍率
-                "ur": round(stdev(ds) * 10 / (rate if rate and rate > 0 else 1.0), 1)
-                if len(ds) > 1 else None,
-            }
-        )
+        ds = [e.hit_delta for e in seg if e.hit_delta is not None]
+        out.append({
+            "index": i, "start": round(lo), "end": round(hi),
+            "notes": sum(includes(n.note_time) for n in notes), "judgements": len(seg),
+            "errors": sum(e.result in ("ok", "meh", "miss") for e in seg),
+            "miss": sum(e.result == "miss" for e in seg),
+            "acc": round(sum(_event_weight(e, mode) for e in seg) / len(seg) * 100, 2),
+            "meanDelta": round(sum(ds) / len(ds), 2) if ds else None,
+            "ur": round(unstable_rate(ds) / (rate or 1.0), 1) if len(ds) > 1 else None,
+        })
     return out
 
 
@@ -500,34 +487,23 @@ def _combo_breaks(match: MatchResult, limit: int = 200,
     两个值分开给：明细要控制体积，评语里的"全曲断了 N 次"必须是真实总数。
     早先直接拿列表长度当次数，整局崩掉时永远显示 200。
     """
+    events = match.events(mode) if hasattr(match, "events") else [
+        scoring.Event(i, "tap", n.note_time, n.note_time, n.judgement, n.delta)
+        for i, n in enumerate(match.notes)]
+    indexed = {getattr(n, "obj_index", i): n for i, n in enumerate(match.notes)}
     out = []
     total = 0
-    for n in match.notes:
-        reason = ""
-        if mode in ("v2", "classic"):
-            head = n.head_judgement_classic if mode == "classic" else n.head_judgement
-            tail = n.tail_judgement_classic if mode == "classic" else n.tail_judgement
-            if head == "miss":
-                reason = "漏接"
-            elif tail == "miss":
-                reason = "长按尾判失误"
-            elif n.body_break:
-                reason = "长按提前松手"
-        elif n.judgement == "miss" or n.dropped:
-            reason = "漏接" if n.judgement == "miss" else "长按提前松手"
-        if not reason:
+    for e in events:
+        if not e.breaks:
             continue
         total += 1
         if len(out) >= limit:
-            continue          # 明细收够了，但总数还得数完
-        out.append(
-            {
-                "t": round(n.note_time),
-                "column": n.column,
-                "reason": reason,
-                "delta": round(n.delta, 1) if n.delta is not None else None,
-            }
-        )
+            continue
+        reason = {"break": "长按提前松手", "tail": "长按尾判失误",
+                  "head": "长按头判失误"}.get(e.part, "漏接")
+        out.append({"t": round(e.target), "at": round(e.at), "column": indexed[e.index].column,
+                    "part": e.part, "reason": reason,
+                    "delta": round(e.delta, 1) if e.delta is not None else None})
     return out, total
 
 
@@ -537,7 +513,7 @@ def _warnings(replay: Replay, beatmap: Beatmap, presses) -> str:
     warn = ""
     if presses and max_col > beatmap.keys:
         warn += "回放里出现第 %d 列，但谱面只有 %d 键，可能配错了谱面。" % (max_col, beatmap.keys)
-    if replay.beatmap_md5 and beatmap.md5 and replay.beatmap_md5.lower() != beatmap.md5.lower():
+    if beatmap.identity(replay.beatmap_md5) == "mismatch":
         warn += "回放的谱面 MD5 与所选谱面不一致（%s vs %s），结果可能不准。" % (
             replay.beatmap_md5[:8],
             beatmap.md5[:8],
@@ -555,14 +531,22 @@ def _compact_notes(match: MatchResult, atts: list, atts_v2: list | None = None,
     归因类别给三份（cat / cat2 / catc）：三套判定下的"失误"集合不同，切换口径时
     失误清单的分类也要跟着变。时间、列、误差这些共用，不重复存。
     """
-    att_by_note = {id(a.note): a for a in atts}
-    att2_by_note = {id(a.note): a for a in (atts_v2 or [])}
-    att3_by_note = {id(a.note): a for a in (atts_classic or [])}
+    def by_object(items):
+        # 一个物件最多着一种主色。两处失误的明细仍各自保存在 errors。
+        by_id = {}
+        for a in items or ():
+            old = by_id.get(a.note.obj_index)
+            if old is None or a.confidence > old.confidence:
+                by_id[a.note.obj_index] = a
+        return by_id
+    att_by_note, att2_by_note, att3_by_note = map(by_object, (atts, atts_v2, atts_classic))
     out = []
-    for n in match.notes:
-        a = att_by_note.get(id(n))
-        a2 = att2_by_note.get(id(n))
-        a3 = att3_by_note.get(id(n))
+    v1_notes = match.mode_notes.get("v1", match.notes)
+    for i, n in enumerate(match.notes):
+        timing = v1_notes[i]
+        a = att_by_note.get(n.obj_index)
+        a2 = att2_by_note.get(n.obj_index)
+        a3 = att3_by_note.get(n.obj_index)
         out.append(
             {
                 "t": round(n.note_time, 2),
@@ -571,15 +555,15 @@ def _compact_notes(match: MatchResult, atts: list, atts_v2: list | None = None,
                 # V2 / Classic 判定：切口径时播放器读这个，颜色与失误过滤都用它
                 "j2": JUDGEMENT_CODE.get(n.judgement_v2 or n.judgement, 5),
                 "jc": JUDGEMENT_CODE.get(n.judgement_classic or n.judgement, 5),
-                "d": round(n.delta, 2) if n.delta is not None else None,
+                "d": round(timing.delta, 2) if timing.delta is not None else None,
                 "h": round(n.end_time, 2) if n.is_hold and n.end_time is not None else None,
                 # 松手偏差（ms）：回放页要按它画出"实际松手的位置"，只有长按才有
-                "rd": round(n.release_delta, 2) if n.is_hold and n.release_delta is not None else None,
+                "rd": round(timing.release_delta, 2) if n.is_hold and timing.release_delta is not None else None,
                 "e": 1 if n.is_flaw else 0,
                 "sev": n.severity,
                 "e2": 1 if n.is_flaw_for("v2") else 0,
                 "sev2": n.severity_for("v2"),
-                "bb": 1 if n.body_break else 0,
+                "bb": 1 if timing.body_break else 0,
                 "cat": a.category if a else None,
                 "cat2": a2.category if a2 else None,
                 "catc": a3.category if a3 else None,
@@ -614,6 +598,7 @@ def _error_payload(atts: list, ctx_by_index: dict[int, patterns.NoteContext],
             {
                 "t": round(n.note_time, 2),
                 "column": n.column,
+                "part": n.error_part, "headTime": n.head_time,
                 "judgement": judged,
                 "judgementLabel": JUDGEMENT_LABEL.get(judged, judged),
                 "delta": round(n.delta, 2) if n.delta is not None else None,
@@ -646,10 +631,13 @@ def _summary(match: MatchResult, replay: Replay, atts: list, combo_breaks: list[
     deltas = match.deltas(mode)
     notes = match.notes
     v2_parts = match.score_v2_parts(mode)
-    # ScoreV2：osu! 现行计分，两段式（连击分 + 准度分），长按算头尾两次判定。
-    # stable 的 ScoreV2 mod 是 20 万连击 / 80 万准度；lazer 默认是 1 万 / 99 万，两个都给。
-    score_v2, grade_v2 = match.score_v2(mode=mode)
-    score_v2_lazer, _ = match.score_v2(lazer=True, mode=mode)
+    score_v2 = scoring.v2_score(v2_parts["accuracy"], v2_parts["comboRatio"])
+    score_v2_lazer = scoring.v2_score(v2_parts["accuracy"], v2_parts["comboRatio"], lazer=True)
+    grade_v2 = scoring.grade(v2_parts["accuracy"], match.counts("classic" if mode == "classic" else "v2"))
+    native = (not replay.truncated and match.beatmap.identity(replay.beatmap_md5) != "mismatch"
+              and mode == detect_judge_mode(replay.version, replay.mods, replay.score_info))
+    recorded = scoring.recorded_rank(replay.score_info) if native else None
+    grade = scoring.grade(match.accuracy(mode) / 100, match.counts(mode))
     return {
         "accuracy": round(match.accuracy(mode), 2),
         # UR 官方口径：误差总体标准差 ×10，DT/HT 下还要除以倍率
@@ -662,6 +650,11 @@ def _summary(match: MatchResult, replay: Replay, atts: list, combo_breaks: list[
         "p90": round(percentile(deltas, 0.90), 1) if deltas else 0.0,
         "counts": match.counts(mode),
         "maxCombo": match.max_combo(mode),
+        "native": native,
+        "originalScore": replay.score if native else None,
+        "originalCombo": replay.max_combo if native else None,
+        "rank": recorded or grade, "rankSource": "replay" if recorded else "calculated",
+        "comboUnits": sum(e.part != "break" for e in match.events(mode)),
         "errors": sum(1 for n in notes if n.is_error_for(mode)),
         "flaws": len(atts),
         "errorRate": round(len(atts) / max(1, len(notes)) * 100, 2),
@@ -670,7 +663,7 @@ def _summary(match: MatchResult, replay: Replay, atts: list, combo_breaks: list[
         "comboBreaks": combo_break_count if combo_break_count is not None else len(combo_breaks),
         "scoreV2": score_v2,
         "scoreV2Lazer": score_v2_lazer,
-        "gradeV2": grade_v2,
+        "gradeV2": (recorded or grade_v2) if mode != "v1" else grade_v2,
         "accV2": round(v2_parts["accuracy"] * 100, 2),   # ScoreV2 口径准确率（MAX=305 满分）
         "v2Judgements": v2_parts["judgements"],          # 判定次数（长按算 2 次）
     }
@@ -730,22 +723,7 @@ def _alt_name(meta: dict, plain_key: str, unicode_key: str, shown: str) -> str:
     return ""
 
 
-# ScoreV1（mania）的官方计分表。来源：osu! wiki「osu!mania scoring system」。
-# 每个判定的四项：HitValue / HitBonusValue / HitBonus / HitPunishment。
-# 分数 = Σ [ unit×HitValue/320 + unit×HitBonusValue×sqrt(Bonus)/320 ]，
-# 其中 unit = 1,000,000 × ModMultiplier × 0.5 / 物件数，Bonus 初始 100、夹在 [0,100]。
-V1_SCORE_TABLE = {
-    "perfect": (320.0, 32.0, 2.0, 0.0),
-    "great": (300.0, 32.0, 1.0, 0.0),
-    "good": (200.0, 16.0, 0.0, 8.0),
-    "ok": (100.0, 8.0, 0.0, 24.0),
-    "meh": (50.0, 4.0, 0.0, 44.0),
-    "miss": (0.0, 0.0, 0.0, float("inf")),
-}
-
-# 降低难度的 Mod → 分数倍率；提高难度的 Mod → 惩罚除数（wiki 的 ModMultiplier / ModDivider）
-V1_MOD_MULTIPLIER = {"EZ": 0.5, "NF": 0.5, "HT": 0.5}
-V1_MOD_DIVIDER = {"HR": 1.08, "DT": 1.1, "NC": 1.1, "FI": 1.06, "HD": 1.06, "FL": 1.06}
+_v1_score = scoring.v1_score
 
 # 预期成绩的口径：三类各只修「10%（至少 1 个）」。
 #
@@ -754,44 +732,6 @@ V1_MOD_DIVIDER = {"HR": 1.08, "DT": 1.1, "NC": 1.1, "FI": 1.06, "HD": 1.06, "FL"
 # 但每类只取 10%，优先挑「损失最小」的那些（200 比漏接好修）。
 PROJECTION_FIX_RATE = 0.10
 PROJECTION_CATEGORIES = ("distraction", "rhythm", "ability")
-
-
-def _v1_score(judgements: list[str], mods: list[str] | None = None) -> int:
-    """按官方公式算 ScoreV1（0~1,000,000）。
-
-    这是**精确公式**，不是拟合：每个音符贡献
-        基础分 unit × HitValue/320
-      + 奖励分 unit × HitBonusValue × sqrt(Bonus) / 320
-    其中 unit = 1,000,000 × ModMultiplier × 0.5 / 物件数；
-    Bonus 初始 100，每个音符按 HitBonus / HitPunishment 增减，夹在 [0, 100]。
-    300 与 MAX 的 HitValue 差 20（320 vs 300），奖励侧也差（32√100 vs 32√100，靠 HitBonus 2/1 拉开）。
-    """
-    total = len(judgements)
-    if not total:
-        return 0
-    mods = mods or []
-    multiplier = 1.0
-    divider = 1.0
-    for m in mods:
-        if m in V1_MOD_MULTIPLIER:
-            multiplier *= V1_MOD_MULTIPLIER[m]
-        if m in V1_MOD_DIVIDER:
-            divider *= V1_MOD_DIVIDER[m]
-
-    unit = 1000000.0 * multiplier * 0.5 / total
-    bonus = 100.0
-    score = 0.0
-    for j in judgements:
-        hit_value, bonus_value, hit_bonus, hit_punish = V1_SCORE_TABLE.get(j, V1_SCORE_TABLE["miss"])
-        # 顺序按 wiki 原文：Bonus = 上一个 Bonus + HitBonus - HitPunishment，再拿它算奖励分。
-        # 先算分再更新会让每张图系统性偏低（实测 5 份回放都低 0.04~0.9%），反过来只差 0.01~0.7%。
-        if hit_punish == float("inf"):
-            bonus = 0.0
-        else:
-            bonus = min(100.0, max(0.0, bonus + hit_bonus - hit_punish / divider))
-        score += unit * (hit_value / 320.0)
-        score += unit * (bonus_value * (bonus ** 0.5) / 320.0)
-    return round(score)
 
 
 _MSD_CACHE: dict[str, dict] = {}
@@ -810,7 +750,11 @@ def set_msd_cache_path(path: str) -> None:
         if path and os.path.isfile(path):
             try:
                 with open(path, encoding="utf-8") as f:
-                    _MSD_CACHE = json.load(f)
+                    raw = json.load(f)
+                    # 旧版曾将错误手选的谱面结果缓存到回放声明的 MD5 下。
+                    if isinstance(raw, dict) and raw.get("_schema") == 2:
+                        raw.pop("_schema")
+                        _MSD_CACHE = raw
             except (OSError, ValueError):
                 _MSD_CACHE = {}
 
@@ -819,11 +763,13 @@ def _save_msd_cache() -> None:
     """落盘用快照：持锁期间别的线程改不到这份 dict。调用方需持有 _MSD_LOCK。"""
     if not _MSD_CACHE_PATH:
         return
-    snapshot = dict(_MSD_CACHE)
+    snapshot = {"_schema": 2, **_MSD_CACHE}
     try:
         os.makedirs(os.path.dirname(_MSD_CACHE_PATH), exist_ok=True)
-        with open(_MSD_CACHE_PATH, "w", encoding="utf-8") as f:
+        tmp = _MSD_CACHE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(snapshot, f, ensure_ascii=False)
+        os.replace(tmp, _MSD_CACHE_PATH)
     except OSError:
         pass
 
@@ -834,7 +780,7 @@ def msd_for(beatmap_md5: str, beatmap) -> dict:
     MSD 只由谱面决定、与回放无关，所以缓存键用 beatmap md5。
     缓存命中不在锁外直接返回：dict 在另一线程里可能正被替换（改缓存路径）。
     """
-    key = (beatmap_md5 or "").lower()
+    key = (getattr(beatmap, "md5", "") or beatmap_md5 or "").lower()
     if key:
         with _MSD_LOCK:
             cached = _MSD_CACHE.get(key)
@@ -858,92 +804,48 @@ def msd_for(beatmap_md5: str, beatmap) -> dict:
 
 
 def _pick_fixable(atts, mode: str = "v1") -> set[int]:
-    """挑出"修一下就能好"的击打，返回它们的 id(note) 集合。
+    """挑出可以改善的击打，返回谱面物件 ID 集合。
 
     口径：三类成因各只修 10%（至少 1 个），且优先修「损失最小」的那些
     （200 比漏接好修；同样一档里偏得少的更好纠正）。
     """
     by_cat: dict[str, list] = {}
     for a in atts:
-        if a.category in PROJECTION_CATEGORIES:
+        if a.category in PROJECTION_CATEGORIES and a.note.is_flaw_for(mode):
             by_cat.setdefault(a.category, []).append(a)
     to_fix: set[int] = set()
     for items in by_cat.values():
         items.sort(key=lambda a: (a.note.severity_for(mode), abs(a.note.delta or 0.0)))
         take = max(1, round(len(items) * PROJECTION_FIX_RATE))
         for a in items[:take]:
-            to_fix.add(id(a.note))
+            to_fix.add(a.note.obj_index)
     return to_fix
-
-
-def _projected_judgements(match: MatchResult, to_fix: set[int], mode: str):
-    """按"修好的那几条算 300、其余照旧"重算判定序列，返回（原判定, 新判定, 原权重和, 新权重和, 修了几条）。
-
-    单独一段是因为它要被两处共用：准确率与连击用新序列直接算，
-    分数还要把两条序列都送进 ScoreV1 公式，两份序列必须是同一次遍历的结果。
-    """
-    fix_weight = (V2_ACC_VALUE["great"] / 305.0) if mode in ("v2", "classic") else V1_WEIGHTS["great"]
-    cur_js: list[str] = []
-    new_js: list[str] = []
-    cur_w = 0.0
-    new_w = 0.0
-    fixed = 0
-    for n in match.notes:
-        judged = n.judged(mode)
-        cur_js.append(judged)
-        w = _weight(n, mode)
-        cur_w += w
-        if id(n) in to_fix:
-            fixed += 1
-            new_js.append("great")
-            new_w += fix_weight
-        else:
-            new_js.append(judged)
-            new_w += w
-    return cur_js, new_js, cur_w, new_w, fixed
 
 
 def _projection(match: MatchResult, atts, actual_score: int = 0, mods: list[str] | None = None,
                 mode: str = "v1") -> dict:
-    """把"容易解决的失误"当成已经修好，重算准确率与 v1 分数。
-
-    口径要说清楚，否则就是个画饼的数字：
-      * 三类成因各只修 **10%（至少 1 个）**，且优先修「损失最小」的那些。
-      * 修好 = 那一击按 300（great）算，而不是 320 —— 保守一点，别拿满分当预期。
-      * 连击按修好的那几条重算，断连补上会带来额外分数。
-      * 准确率按当前判定口径算；分数涨幅仍用 ScoreV1 公式，V2 下只看准确率变化。
-
-    """
-    total = len(match.notes)
-    if not total:
+    """只变更指定物件的判定。两次计分使用完全相同的 V1 结算顺序、模组和分母。"""
+    if mode != "v1" or not match.notes:
         return {}
-    to_fix = _pick_fixable(atts, mode)
-    cur_js, new_js, cur_w, new_w, fixed = _projected_judgements(match, to_fix, mode)
-
-    cur_acc = cur_w / total * 100.0
-    new_acc = new_w / total * 100.0
-    cur_combo = max_combo_from(cur_js)
-    new_combo = max_combo_from(new_js)
-    # 分数用官方的 ScoreV1 公式（基础分 + 奖励分）直接算，两端同一把尺子，不做任何比例校准。
-    # 回放头里的官方分数单独放在 officialScore 里，只作对照。
-    # 「现在」的分数按状态机的判定顺序算（改判之前，顺序与 notes 一致的情况极少）；
-    # 修好 N 条之后是假设值，只能按物件顺序近似
-    cur_model = _v1_score(match.judge_order or cur_js, mods)
-    new_model = _v1_score(new_js, mods)
-    # 基准分用回放里那个**真实分数**（如果合法），涨幅用官方公式算出的差值：
-    # 这样"现在"和游戏里一字不差，涨幅也不是凭空的比例系数，而是公式给的增量。
-    if 0 < actual_score <= 1000000:
-        cur_score = actual_score
-        new_score = min(1000000, actual_score + (new_model - cur_model))
-    else:
-        cur_score, new_score = cur_model, min(1000000, new_model)
+    events = match.events("v1")
+    units = [e for e in events if e.result]
+    if not units:
+        return {}
+    repaired = _pick_fixable(atts, mode)
+    before = [e.result for e in units]
+    after = ["great" if e.index in repaired else e.result for e in units]
+    def values(grades, fixed):
+        acc = sum(scoring.V2_COMBO_VALUE[j] for j in grades) / (300 * len(grades)) * 100
+        return {"accuracy": round(acc, 2), "score": _v1_score(grades, mods),
+                "maxCombo": scoring.peak_combo(events, fixed)}
+    current = values(before, set())
+    projected = values(after, repaired)
     return {
-        "fixable": fixed,
-        "current": {"accuracy": round(cur_acc, 2), "score": cur_score, "maxCombo": cur_combo},
-        "projected": {"accuracy": round(new_acc, 2), "score": new_score, "maxCombo": new_combo},
-        "gain": {"accuracy": round(new_acc - cur_acc, 2), "score": new_score - cur_score},
-        "officialScore": actual_score if 0 < actual_score <= 1000000 else None,
-        "note": "分数按官方 ScoreV1 公式（基础分 + 奖励分）计算；officialScore 是回放头里的实际分数，用于对照",
+        "fixable": len(repaired), "current": current, "projected": projected,
+        "gain": {"accuracy": round(projected["accuracy"] - current["accuracy"], 2),
+                 "score": projected["score"] - current["score"]},
+        "officialScore": actual_score if actual_score > 0 else None,
+        "note": "当前与预期均按同一套 V1 判定顺序重算，回放原分单独展示。",
     }
 
 
@@ -997,13 +899,15 @@ def _map_class(pattern_detail: list[dict], holds: int = 0, notes: int = 0) -> di
     }
 
 
-def _ln_release_stats(match: MatchResult) -> dict:
+def _ln_release_stats(match: MatchResult, mode: str = "v1") -> dict:
     """hybrid / LN 图的松手偏差：四个轨道各自的平均 + 总平均。
 
     正值表示松手晚于长条尾部，负值表示提前；单位毫秒。按住到结束的 0.0 也计入，
     因为它代表尾判没有偏差，不该被悄悄排除。
     """
-    holds = [n for n in match.notes if n.is_hold and n.release_delta is not None]
+    holds = [n for n in match.notes if n.is_hold and n.release_delta is not None
+             and (n.judgement if mode == "v1" else n.tail_judgement_classic if mode == "classic"
+                  else n.tail_judgement) != "miss"]
 
     def mean(values: list[float]) -> float | None:
         return round(sum(values) / len(values), 2) if values else None
@@ -1056,18 +960,6 @@ def _pattern_stats(match: MatchResult, ctx_by_index: dict[int, patterns.NoteCont
     return rows
 
 
-def _file_hash(path: str) -> str:
-    """整个 .osr 的 sha1（前 16 位够用，碰撞概率可以忽略）。读不到就给空串。"""
-    try:
-        h = hashlib.sha1()
-        with open(long_path(path), "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 16), b""):
-                h.update(chunk)
-        return h.hexdigest()[:16]
-    except OSError:
-        return ""
-
-
 def _replay_block(replay: Replay, verify: dict, column_order: list[int] | None = None) -> dict:
     """回放元信息块（玩家、Mod、头部判定数、解析自检）。
 
@@ -1080,15 +972,19 @@ def _replay_block(replay: Replay, verify: dict, column_order: list[int] | None =
     return {
         "file": os.path.basename(replay.path),
         "beatmapMd5": replay.beatmap_md5,
-        "replayMd5": replay.replay_md5,
-        "fileHash": _file_hash(replay.path),
+        "key": replay.key,
+        "replayMd5": replay.key if replay.key != replay.file_hash else "",
+        "fileHash": replay.file_hash,
+        "truncated": replay.truncated,
+        "rank": scoring.recorded_rank(replay.score_info),
+        "scoreWithoutMods": (replay.score_info or {}).get("total_score_without_mods"),
         "player": replay.player or "(未知玩家)",
         "score": replay.score,
         "maxCombo": replay.max_combo,
         "mods": mods_human(replay.mods, replay.rate),
         "modsList": replay.mod_names,
         "rate": replay.rate,
-        "date": replay.timestamp.strftime("%Y-%m-%d %H:%M") if replay.timestamp else "",
+        "date": replay.timestamp.strftime("%Y-%m-%d %H:%M:%S") if replay.timestamp else "",
         "headerCounts": replay.header_judgements,
         "frames": len(replay.frames),
         # Random mod 推断出的列序（谱面列 → 按键列）；没开 Random 时为 null。
@@ -1236,44 +1132,43 @@ def _judge_model(replay: Replay) -> str:
     return "lazer" if int(replay.version or 0) >= LAZER_VERSION else "stable"
 
 
-def _merge_converted_v1(laz: MatchResult, stable: MatchResult) -> None:
-    """把 stable 口径的 Classic 结果搬进 lazer 的配对结果。
-
-    V1 不搬：lazer 回放没有「V1 / ScoreV2」之分，回放头记的 300/100/50 就是
-    perfect+great / good / ok+meh 的合并（compare_with_header 也是这么比的），
-    直接用 lazer 的判定合并就能对上。拿 stable 的逐帧机器重算反而会多出几个
-    漏接——实测同一局 lazer 回放，头记 38 漏，stable 机器算出 42 漏。
-    """
-    by_obj = {n.obj_index: n for n in stable.notes}
-    for note in laz.notes:
-        src = by_obj.get(note.obj_index)
-        if src is None:
-            continue
-        note.head_judgement_classic = src.head_judgement_classic
-        note.tail_judgement_classic = src.tail_judgement_classic
-        note.judgement_classic = src.judgement_classic
-
-
 def _pair(beatmap: Beatmap, presses, releases, algo: str = "C",
           mods: list[str] | None = None, frames=None,
           column_map: list[int] | None = None,
-          model: str = "stable", rate: float | None = None) -> MatchResult:
-    if frames:
-        stable = match_replay_frames(beatmap, frames, mods=mods, column_map=column_map, rate=rate)
-        if model != "lazer":
-            match = stable
-        else:
-            # lazer：事件驱动 + lazer 窗口。它没有逐帧状态机，长条是「按下判头、
-            # 松手判尾」，用 stable 的机器只会把松手时机算成 break/miss。
-            # note_lock：lazer 的 OrderedHitPolicy（下一个音符起点一到，前一个就不可打），
-            # 密集单点上归属与结算都靠它对齐，stable 没有这层锁。
-            # lazer 的判定粒度与 stable 不同（头 / 尾 / body 三个单元，尾判在最后一次
-            # 松手时结算），所以走 lazer_engine 的逐帧状态机，而不是事件式配对。
-            win = _scaled_windows(lazer_windows(beatmap.od), mods, rate=rate, half=True)
-            match = lazer_engine.match_lazer(beatmap, frames, win, column_map=column_map)
-            _merge_converted_v1(match, stable)
-    else:
+          model: str = "stable", rate: float | None = None, classic: bool = False) -> MatchResult:
+    if not frames:
         match = match_replay(beatmap, presses, releases, algo=algo, mods=mods, rate=rate)
+    else:
+        stable = match_replay_frames(beatmap, frames, mods=mods, column_map=column_map, rate=rate)
+        match = stable
+        if model == "lazer":
+            speed = rate if rate is not None else (0.75 if "HT" in (mods or ()) else
+                                                   1.5 if set(mods or ()) & {"DT", "NC"} else 1.0)
+            win = lazer_windows(beatmap.od, speed, mods)
+            match = lazer_engine.match_lazer(beatmap, frames, win, column_map=column_map)
+            # stable V1 的按键归属和判定顺序独立于 lazer。保留原始视图供汇总及对比。
+            match.streams["v1"] = stable.streams["v1"]
+            match.mode_notes["v1"] = stable.notes
+            match.mode_ghosts["v1"] = stable.ghosts
+            match.mode_windows["v1"] = stable.windows
+            for n, v1 in zip(match.notes, stable.notes):
+                n.judgement = v1.judgement
+                n.dropped = v1.dropped
+                n.head_judgement_classic = v1.head_judgement_classic
+                n.tail_judgement_classic = v1.tail_judgement_classic
+                n.judgement_classic = v1.judgement_classic
+            if classic:
+                cw = lazer_windows(beatmap.od, speed, mods, classic=True)
+                cl = lazer_engine.match_lazer(beatmap, frames, cw, column_map=column_map)
+                match.streams["classic"] = cl.streams["v2"]
+                match.mode_notes["classic"] = cl.notes
+                match.mode_ghosts["classic"] = cl.ghosts
+                match.mode_windows["classic"] = cl.windows
+                for note, src in zip(match.notes, cl.notes):
+                    for target in (src, note):
+                        target.head_judgement_classic = src.head_judgement
+                        target.tail_judgement_classic = src.tail_judgement
+                        target.judgement_classic = src.judgement_v2
     if not match.notes:
         raise AnalyzeError("谱面里没有可分析的物件，或者回放与谱面完全不匹配。")
     return match
@@ -1298,7 +1193,12 @@ def _verify_against_header(match: MatchResult, replay: Replay, warn: str) -> tup
 
     不拿"任何一项不相等"当条件 —— DT/HT 的判定窗口口径本来就有出入，那样会频繁误报。
     """
-    verify = compare_with_header(match, replay.header_judgements)
+    mode = detect_judge_mode(replay.version, replay.mods, replay.score_info)
+    verify = compare_with_header(match, replay.header_judgements, mode)
+    if not verify["comparable"]:
+        if verify["total_header"]:
+            warn += "回放判定总数与谱面物件或头尾数不符，无法逐档校验。"
+        return verify, warn
     header_miss = verify["header"]["miss"]
     mine_miss = verify["mine"]["miss"]
     header_total = verify["total_header"]
@@ -1394,7 +1294,7 @@ def _beatmap_facts(beatmap: Beatmap, blocks, pattern_detail: list[dict],
         # 整图大类（Stream / Jack / Speed / Tech / LN / Hybrid）——界面上直接告诉用户"这是什么图"
         "mapClass": _map_class(pattern_detail, beatmap_payload["holds"], beatmap_payload["notes"]),
         # 谱面难度（MinaCalc MSD）：与回放无关，纯看谱面；页面上画成雷达图
-        "msd": msd_for(replay.beatmap_md5, beatmap),
+        "msd": msd_for(beatmap.md5, beatmap),
         # 锚度只在叠 / 切两个大类下有意义，其它键型给 None
         "anchor": anchor.compute(contexts, anchor.kind_of(pattern_detail)) if contexts else None,
     }
@@ -1411,26 +1311,32 @@ def _build_views(match: MatchResult, replay: Replay, contexts: list,
     views: dict[str, dict] = {}
     atts_by_mode: dict[str, list] = {}
     for mode in modes:
-        atts, cat_summary = attribution.classify_all(match, contexts, blocks, mode)
+        view = match.for_mode(mode)
+        judged = _judgement_view(match, mode)
+        atts, cat_summary = attribution.classify_all(judged, contexts, blocks, mode, rate=replay.rate)
         atts_by_mode[mode] = atts
-        combo_breaks, combo_break_total = _combo_breaks(match, mode=mode)
-        cat_by_note = {id(a.note): a.category for a in atts}
+        combo_breaks, combo_break_total = _combo_breaks(view, mode=mode)
+        cat_by_note = {(a.note.obj_index, a.note.error_part): a.category for a in atts}
         stamina = (cat_summary.get("profile") or {}).get("stamina")
         errors = _error_payload(atts, ctx_by_index, stamina, mode)
         views[mode] = {
-            "summary": _summary(match, replay, atts, combo_breaks, mode, combo_break_total),
+            "summary": _summary(judged, replay, atts, combo_breaks, mode, combo_break_total),
+            "progress": scoring.progress_rows(view.events(mode), mode, replay.mod_names,
+                                              lazer=_judge_model(replay) == "lazer"),
+            "timingsByObject": [[n.delta, n.release_delta, int(n.body_break)] for n in view.notes],
+            "lnStats": _ln_release_stats(view, mode),
             "timeline": _timeline(match, None, cat_by_note, replay.rate, mode),
             "offsetHistogram": _offset_histogram(match, mode=mode),
             "sections": _section_stats(match, replay.rate, 3, mode),
-            "columnStats": _column_stats(match, mode),
+            "columnStats": _column_stats(judged, mode),
             "errors": errors,
             # 密度时间线只给报告定位「哪几段最密」，比 sections 细、比逐音符粗
             "densityTimeline": _density_timeline(contexts, errors),
-            "patterns": _pattern_stats(match, ctx_by_index, mode),
+            "patterns": _pattern_stats(judged, ctx_by_index, mode),
             "comboBreaks": combo_breaks,
             "categories": cat_summary,
-            # 分数投影仍按 ScoreV1 公式；V2 下只留准确率变化，避免两个计分口径混在一起
-            "projection": _projection(match, atts, replay.score, replay.mod_names, mode)
+            # 分数投影只在 V1 口径下提供
+            "projection": _projection(view, atts, replay.score, replay.mod_names, mode)
             if mode == "v1" else {},
         }
     return views, atts_by_mode
@@ -1444,22 +1350,22 @@ def _ln_stats(match: MatchResult, map_class: dict) -> dict | None:
 
 
 def _recent_same_beatmap(replay: Replay) -> dict | None:
-    """同一张图、同一倍率、同一个人的最近几局。没有记录时返回 None。
-
-    查询必须在写库之前：本局是接口返回后才落库的，否则会把自己算成「上一次」。
-    只取同一倍率 —— 1.0× 与 1.2× 的准确率/UR 不在同一把尺子上；
-    还要对玩家 —— 别人发来的回放也会入库，混进来就成了拿别人的 100% 当自己的「上次」。
-    优先用设置里的玩家名，没设置就按这一局回放里的名字。
-    """
+    """按本局玩家和游玩时刻查询，重看旧局时只比较更早的记录。"""
     try:
-        owner = history.configured_player() or (replay.player or "")
+        owner = (replay.player or "").strip()
+        key = getattr(replay, "key", None) or replay.replay_md5
+        stamp = getattr(replay, "timestamp", None)
+        before = stamp.isoformat(timespec="seconds") if stamp else (history.get(key) or {}).get("played_at")
+        if not owner or not before:
+            return None
         past = history.same_beatmap(replay.beatmap_md5, replay.rate, limit=10, owner=owner,
-                                    exclude_key=replay.replay_md5)
-    except Exception:  # noqa: BLE001 - 历史是附加功能，读失败不能影响分析
+                                    exclude_key=key, before=before, strict_player=True)
+    except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
         return None
     if not past:
         return None
-    return {"rate": round(float(replay.rate or 1.0), 3), "items": past}
+    return {"rate": round(float(replay.rate or 1.0), 3), "items": past,
+            "previousCount": past[-1].get("total", len(past))}
 
 
 def _truncated_warning(replay: Replay) -> str:
@@ -1489,7 +1395,8 @@ def analyze(
     column_map = _column_map(replay, column_order, max(1, beatmap.keys))
     model = _judge_model(replay)
     match = _pair(beatmap, presses, releases, "C", replay.mod_names,
-                  frames=frames, column_map=column_map, model=model, rate=replay.rate)
+                  frames=frames, column_map=column_map, model=model, rate=replay.rate,
+                  classic=detect_judge_mode(replay.version, replay.mods, replay.score_info) == "classic")
     watch.mark("match")
 
     contexts, blocks = _build_contexts(beatmap)
@@ -1508,8 +1415,9 @@ def analyze(
         "warnings": [w for w in [warn] if w],
         # 手动指定谱面时最容易配错图：单独给一个布尔，服务端据此决定这一局记不记账。
         # 只看 warnings 文本里有没有"MD5"太脆，改一个字就失效。
-        "md5Mismatch": bool(replay.beatmap_md5 and beatmap.md5
-                            and replay.beatmap_md5.lower() != beatmap.md5.lower()),
+        "beatmapMatch": beatmap.identity(replay.beatmap_md5),
+        "md5Mismatch": beatmap.identity(replay.beatmap_md5) == "mismatch",
+        "truncated": replay.truncated,
         # 判定用的是哪套模型：页面据此给 V1 页签加「换算」提示
         "judgeModel": model,
         "replay": _replay_block(replay, verify, column_order),
@@ -1517,7 +1425,7 @@ def analyze(
         **_beatmap_facts(beatmap, blocks, pattern_detail, beatmap_payload, replay, contexts),
     }
 
-    recent = _recent_same_beatmap(replay)
+    recent = None if common["md5Mismatch"] or replay.truncated else _recent_same_beatmap(replay)
     if recent:
         common["history"] = recent
 
@@ -1543,7 +1451,7 @@ def analyze(
     payload = {
         **common,
         # 顶层保留 V1 字段，旧版前端（以及单文件报告）不用改就能继续读
-        **views["v1"],
+        **{k: v for k, v in views["v1"].items() if k not in ("progress", "timingsByObject")},
         # /api/report/advice 直接拿这份顶层 payload 重算建议，也要能读到 v1 准确率
         "accuracyV1": views["v1"]["summary"]["accuracy"],
         "modes": views,
@@ -1557,7 +1465,10 @@ def analyze(
         "elapsedMs": watch.elapsed_ms(),
         "timings": watch.timings,
     }
-    payload["lnStats"] = _ln_stats(match, common.get("mapClass") or {})
+    if common["mapClass"]["group"] not in ("ln", "hybrid"):
+        for view in views.values():
+            view["lnStats"] = None
+    payload["lnStats"] = views["v1"]["lnStats"]
     # 回放文件没写完（压缩块被截断）时，前端要明确告诉用户"这是残卷"，别让人以为数据就是这么多
     warning = _truncated_warning(replay)
     if warning:
