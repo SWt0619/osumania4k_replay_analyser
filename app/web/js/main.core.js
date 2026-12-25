@@ -314,9 +314,14 @@
     if (!state.data && DATA_TABS.indexOf(name) >= 0) name = "overview";
     // 只看谱面时那页叫 chartonly；点回「谱面难度」要落到它上面，否则是空壳
     if (!state.data && state.chartOnly && name === "chart") name = "chartonly";
-    // 「按…」的改键状态只在回放页有意义，切走就收掉：
-    // 否则下一次按键（哪怕是搜索框里打字）会被它吞掉并写成新键位
-    if (name !== "replay" && App.cancelPlayalongCapture) App.cancelPlayalongCapture();
+    // 「按…」的改键状态和全屏跟打只在回放页有意义，切走时一并收掉，
+    // 防止锁死滚动条或继续拦截全局键盘输入。
+    if (name !== "replay") {
+      if (App.cancelPlayalongCapture) App.cancelPlayalongCapture();
+      if (App.isPlayalongActive && App.isPlayalongActive() && App.stopPlayalong) {
+        App.stopPlayalong(false, true);
+      }
+    }
     syncTabLocks();
     state.tab = name;
     document.querySelectorAll(".rail-btn").forEach((b) => {
@@ -393,6 +398,7 @@
       draw("chartHist", (c) =>
         Charts.drawHistogram(c, d.offsetHistogram, { theme, width: c.clientWidth, height: 200, median: d.summary.medianDelta })
       );
+      if (state.data && window.UI.renderCategories) window.UI.renderCategories(state.data);
       // 本图走势：数据在 ui.js 里，切页/改窗口时按当前宽度重画
       if (window.UI.drawProgressChart) window.UI.drawProgressChart();
     }
