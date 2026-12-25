@@ -228,7 +228,7 @@ def play_value(session: dict) -> float | None:
         acc = float(session.get("accuracy"))
     except (TypeError, ValueError):
         return None
-    if not base or base <= 0 or not acc:
+    if not math.isfinite(base) or base == 0 or not math.isfinite(acc) or not acc:
         return None
     # 91% 以下说明这一局自己都没打明白，读不出"离下一段多远"，留在历史里但不进评估
     if acc < MIN_ACC:
@@ -426,10 +426,10 @@ def ln_play_value(session: dict) -> float | None:
     """
     try:
         base = float(session.get("ln_dan_value") or 0)
-        acc = float(session.get("accuracy") or 0)
+        acc = float(session.get("accuracy_v2") or 0)
     except (TypeError, ValueError):
         return None
-    if base <= 0 or not acc:
+    if not math.isfinite(base) or base <= 0 or not math.isfinite(acc) or not acc:
         return None
     if acc < LN_MIN_ACC:
         return None
@@ -441,6 +441,7 @@ def ln_play_value(session: dict) -> float | None:
 
 def _ln_play_row(session: dict, value: float) -> dict:
     row = _play_row(session, value)
+    row["acc"] = round(float(session["accuracy_v2"]), 2)
     # 卡片上要显示"这张图本身是几段"，LN 专区用的是面条段位
     row["dan"] = round(float(session.get("ln_dan_value") or 0), 2)
     row["label"] = dan.ln_label(session.get("ln_dan_value"))
@@ -459,8 +460,11 @@ def _ln_play_rows(kept: list[dict]) -> tuple[list[dict], int, int, int]:
     low_acc = 0
     no_dan = 0
     for s in kept:
+        if s.get("accuracy_v2") is None:
+            # 旧库没有独立 V2 字段时等待重算，严禁读取 V1 顶替。
+            continue
         try:
-            acc = float(s.get("accuracy") or 0)
+            acc = float(s.get("accuracy_v2") or 0)
         except (TypeError, ValueError):
             acc = 0.0
         if acc < LN_MIN_ACC:
@@ -614,6 +618,7 @@ def evaluate(sessions: list[dict], profile: dict | None = None) -> dict:
         "duplicates": ln_dup,
         # 老记录只有 RC 段位、算不出面条折合的条数
         "noDan": ln_no_dan,
+        "noAccuracyV2": sum(s.get("accuracy_v2") is None for s in ln_kept),
         "others": ln_others,
         "unknown": ln_unknown,
         "passAcc": LN_PASS_ACC,
