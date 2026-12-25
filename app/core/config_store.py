@@ -14,10 +14,14 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
+import threading
 from typing import Iterable
 
 from ..paths import CACHE_DIR
 from .beatmap import long_path
+
+_LOCK = threading.Lock()
 
 
 def path_of(cache_dir: str | None = None) -> str:
@@ -34,14 +38,32 @@ def read(cache_dir: str | None = None) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _write_unlocked(data: dict, cache_dir: str | None = None) -> None:
+    target = path_of(cache_dir)
+    folder = os.path.dirname(target) or "."
+    os.makedirs(long_path(folder), exist_ok=True)
+    tmp = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=long_path(folder),
+            prefix=".config.", suffix=".tmp", delete=False,
+        ) as f:
+            tmp = f.name
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(long_path(tmp), long_path(target))
+    except Exception:
+        if tmp:
+            try:
+                os.remove(long_path(tmp))
+            except OSError:
+                pass
+        raise
+
+
 def write(data: dict, cache_dir: str | None = None) -> None:
     """整体写盘。失败抛 OSError，由调用方决定是提示用户还是静默。"""
-    target = path_of(cache_dir)
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    tmp = target + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, target)
+    with _LOCK:
+        _write_unlocked(data, cache_dir)
 
 
 def merge(changes: dict, remove: Iterable[str] = (), cache_dir: str | None = None) -> dict:
@@ -49,9 +71,10 @@ def merge(changes: dict, remove: Iterable[str] = (), cache_dir: str | None = Non
 
     先删后加：同一个键同时出现在 changes 与 remove 里时，以 changes 为准。
     """
-    data = read(cache_dir)
-    for key in remove:
-        data.pop(key, None)
-    data.update(changes)
-    write(data, cache_dir)
-    return data
+    with _LOCK:
+        data = read(cache_dir)
+        for key in remove:
+            data.pop(key, None)
+        data.update(changes)
+        _write_unlocked(data, cache_dir)
+        return data
