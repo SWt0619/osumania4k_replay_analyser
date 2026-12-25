@@ -28,14 +28,21 @@ def _folder(cache_dir: str, name: str) -> str:
 
 
 def folder_size(folder: str) -> tuple[int, int]:
-    """（字节数, 文件数）。读不到就当 0：设置页不该因为某个目录权限问题整块报错。"""
+    """（字节数, 文件数），递归统计子目录以与 _remove_tree 保持一致。
+
+    读不到就当 0：设置页不该因为某个目录权限问题整块报错。
+    """
     total = 0
     count = 0
     try:
         with os.scandir(folder) as it:
             for entry in it:
                 try:
-                    if entry.is_file(follow_symlinks=False):
+                    if entry.is_dir(follow_symlinks=False):
+                        sub_total, sub_count = folder_size(entry.path)
+                        total += sub_total
+                        count += sub_count
+                    elif entry.is_file(follow_symlinks=False):
                         total += entry.stat(follow_symlinks=False).st_size
                         count += 1
                 except OSError:
