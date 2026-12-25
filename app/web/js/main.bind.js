@@ -220,14 +220,16 @@
       App.savePrefs();
     });
 
-    // 音画偏移：只影响"谱面时间"相对音频的平移，不改数据
+    // 音画偏移：只影响"谱面时间"相对音频的平移，不改数据；对比模式两路画布同步刷新
     $("offset").addEventListener("input", (e) => {
       App.state.audioOffset = Number(e.target.value) || 0;
       App.syncOffsetUi();
-      if (App.state.player) {
-        App.state.player.setTime(App.currentTimeMs());
-        App.state.player.render();
-      }
+      const now = App.currentTimeMs();
+      [App.state.player, App.state.player2].forEach((p) => {
+        if (!p) return;
+        p.setTime(now);
+        p.render();
+      });
       App.updateTransport();
       App.savePrefs();
     });
@@ -493,7 +495,7 @@
           danLabel,
           danNote,
           // 卡片画的是当前口径的数据，文件名也带上同一套标记（SV1 / SV2）
-          judge: App.state.judgeMode,
+          judge: data.judgeMode,
         });
         window.UI.toast(saved && saved.dir
           ? "成绩卡已保存到 " + saved.dir + "/" + saved.name
@@ -600,19 +602,40 @@
         if (App.state.busy) return;
         App.state.busy = true;
         App.state.lastReplay = { kind: "local", name: it.name };
-        window.UI.loading(true, "正在读取本地回放…");
+        const ticket = { cancelled: false };
+        App.state.importTicket = ticket;
+        App.showLoading("正在读取本地回放…", () => {
+          ticket.cancelled = true;
+          if (App.state.importTicket === ticket) {
+            App.state.busy = false;
+            if (App.state.activeXhr) {
+              try { App.state.activeXhr.abort(); } catch (err) { /* ignore */ }
+            }
+            App.state.activeXhr = null;
+            App.hideLoading();
+            App.stopWaiting();
+          }
+          window.UI.toast("已取消");
+        });
         App.setStage("正在分析本地回放");
         App.startWaiting();
-        window.API.analyzeLocal(it.name)
-          .then((data) => App.renderAnalysis(data))
+        window.API.analyzeLocal(it.name, { onXhr: (xhr) => { App.state.activeXhr = xhr; } })
+          .then((data) => {
+            if (ticket.cancelled || App.state.importTicket !== ticket) return;
+            App.renderAnalysis(data);
+          })
           .catch((e) => {
+            if (ticket.cancelled || App.state.importTicket !== ticket) return;
             window.UI.loading(false);
             if (e.needsInput) App.openBeatmapModal(e.payload || {});
             else window.UI.toast(e.message || "分析失败", true);
           })
           .finally(() => {
-            App.stopWaiting();
-            App.state.busy = false;
+            if (App.state.importTicket === ticket) {
+              App.stopWaiting();
+              App.state.busy = false;
+              App.state.activeXhr = null;
+            }
           });
       });
       ul.appendChild(li);
