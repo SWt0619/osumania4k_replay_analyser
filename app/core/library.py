@@ -9,9 +9,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -25,7 +27,10 @@ from .osu_dirs import (
     detected_songs_roots,
 )
 
-CACHE_VERSION = 3
+CACHE_VERSION = 4
+# 缓存条目达到这个数才走"直接读缓存、不扫目录"的快速启动；
+# 小库扫一遍本来就不慢，保留逐文件校验更稳（改了文件要能重新哈希）。
+FAST_CACHE_MIN = 200
 
 # 超过 20 星的难度黑名单，由 _dataset/build_star_index.py 生成。
 # 只按 (bid, Version) 精确排除，不能按图包整包排除：同一个图包里其他难度要照常可用。
@@ -142,29 +147,34 @@ def _stamp_dir(path: str, deep: bool = False) -> tuple:
         names = os.listdir(long_path(path))
     except OSError:
         return (path, -1, 0.0)
+    # 改名不一定改变文件 mtime。目录名和每项时间也纳入快照。
+    fingerprint = hashlib.blake2s(digest_size=16)
     latest = 0.0
-    for name in names:
+    for name in sorted(names):
         try:
-            latest = max(latest, os.stat(os.path.join(long_path(path), name)).st_mtime)
+            stat = os.stat(long_path(os.path.join(path, name)))
+            latest = max(latest, stat.st_mtime)
+            fingerprint.update(os.fsencode(name))
+            fingerprint.update(str((stat.st_size, stat.st_mtime_ns)).encode("ascii"))
         except OSError:
             continue
     if not deep:
-        return (path, len(names), round(latest, 1))
+        return (path, len(names), latest, fingerprint.hexdigest())
 
     count = 0
     total = 0.0
     for name in names:
-        sub = os.path.join(long_path(path), name)
+        sub = os.path.join(path, name)
         try:
-            for sub2 in os.listdir(sub):
+            for sub2 in os.listdir(long_path(sub)):
                 try:
-                    total += os.stat(os.path.join(sub, sub2)).st_mtime
+                    total += os.stat(long_path(os.path.join(sub, sub2))).st_mtime
                     count += 1
                 except OSError:
                     continue
         except OSError:
             continue
-    return (path, len(names), round(latest, 1), count, round(total, 1))
+    return (path, len(names), latest, count, round(total, 1), fingerprint.hexdigest())
 
 
 def _entry_for(full: str, cache: dict[str, LibraryEntry], sniff: bool = False,
@@ -177,11 +187,11 @@ def _entry_for(full: str, cache: dict[str, LibraryEntry], sniff: bool = False,
     """
     if st is None:
         try:
-            st = os.stat(full)
+            st = os.stat(long_path(full))
         except OSError:
             return None, False
     hit = cache.get(full)
-    if hit is not None and hit.size == st.st_size and abs(hit.mtime - st.st_mtime) < 1.0:
+    if hit is not None and hit.size == st.st_size and hit.mtime == st.st_mtime:
         return hit, False
     if sniff and not _looks_like_osu(full):
         return None, False
@@ -207,9 +217,9 @@ def _entry_for(full: str, cache: dict[str, LibraryEntry], sniff: bool = False,
 
 def _iter_tree(root: str):
     """遍历目录树，产出 (路径, stat)。用 scandir 顺手取 stat，避免再 stat 一遍。"""
-    stack = [long_path(root)]
+    stack = [root]
     while stack:
-        cur = stack.pop()
+        cur = long_path(stack.pop())
         try:
             with os.scandir(cur) as it:
                 for e in it:
@@ -269,7 +279,7 @@ def _scan_lazer_store(store_root: str, cache: dict[str, LibraryEntry],
             continue  # 正常命名的交给普通扫描，免得同一份文件被索引两遍
         if skip is not None:
             prev = skip.get(full)
-            if prev and prev[0] == st.st_size and abs(prev[1] - st.st_mtime) < 1.0:
+            if prev and prev[0] == st.st_size and prev[1] == st.st_mtime:
                 continue
         entry, did_hash = _entry_for(full, cache, sniff=True, st=st)
         if entry is None:
@@ -298,7 +308,7 @@ def _resolve_md5_conflicts(entries: list[LibraryEntry]) -> dict[str, LibraryEntr
     return by_md5
 
 
-def _load_cache_file(cache_path: str, root: str) -> tuple[dict[str, LibraryEntry], dict[str, tuple[int, float]]]:
+def _load_cache_file(cache_path: str, root: str) -> tuple[dict[str, LibraryEntry], dict[str, tuple[int, float]], tuple]:
     """读落盘索引，返回（条目, 已确认不是谱面的文件）。
 
     第二项是"负缓存"：lazer 的 files 库里有几千个音频、图片、视频，
@@ -306,14 +316,14 @@ def _load_cache_file(cache_path: str, root: str) -> tuple[dict[str, LibraryEntry
     记下"这个文件不是谱面"，下次大小和时间都没变就跳过。
     """
     if not cache_path or not os.path.isfile(cache_path):
-        return {}, {}
+        return {}, {}, ()
     try:
         with open(cache_path, "r", encoding="utf-8") as f:
             data = json.load(f)
     except Exception:  # noqa: BLE001
-        return {}, {}
+        return {}, {}, ()
     if data.get("version") != CACHE_VERSION or data.get("root") != root:
-        return {}, {}
+        return {}, {}, ()
     skipped: dict[str, tuple[int, float]] = {}
     for item in data.get("skipped") or []:
         try:
@@ -336,7 +346,8 @@ def _load_cache_file(cache_path: str, root: str) -> tuple[dict[str, LibraryEntry
             )
         except (KeyError, TypeError, ValueError):
             continue
-    return out, skipped
+    stamp = data.get("stamp") or []
+    return out, skipped, tuple(tuple(x) if isinstance(x, list) else x for x in stamp)
 
 
 def _save_cache_file(cache_path: str, lib: "Library") -> None:
@@ -347,6 +358,7 @@ def _save_cache_file(cache_path: str, lib: "Library") -> None:
         "version": CACHE_VERSION,
         "root": lib.root,
         "builtAt": lib.built_at,
+        "stamp": lib._stamp_at,
         "files": [
             {"p": e.path, "raw": e.md5_raw, "lf": e.md5_lf, "crlf": e.md5_crlf, "size": e.size, "mtime": e.mtime}
             for e in lib.entries
@@ -357,14 +369,23 @@ def _save_cache_file(cache_path: str, lib: "Library") -> None:
             for path, (size, mtime) in lib._skipped.items()
         ],
     }
-    tmp = cache_path + ".tmp"
+    tmp = ""
     try:
-        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as f:
+        folder = os.path.dirname(cache_path) or "."
+        os.makedirs(long_path(folder), exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=long_path(folder),
+            prefix=".lib.", suffix=".tmp", delete=False,
+        ) as f:
+            tmp = f.name
             json.dump(data, f, ensure_ascii=False)
-        os.replace(tmp, cache_path)
+        os.replace(long_path(tmp), long_path(cache_path))
     except OSError:
-        pass
+        if tmp:
+            try:
+                os.remove(long_path(tmp))
+            except OSError:
+                pass
 
 
 @dataclass
@@ -403,8 +424,31 @@ class Library:
             # force 只表示"别管 TTL，现在重建"，不是"把所有文件重新哈希一遍"。
             # 缓存按 (路径, 大小, mtime) 复用，重建基本只剩目录遍历；
             # 丢掉缓存会让每次刷新都花四秒多去哈希几千个文件，而它们几乎全没变。
-            cached, skipped = _load_cache_file(cache_path, root)
+            cached, skipped, old_stamp = _load_cache_file(cache_path, root)
             self._skipped = skipped
+
+            # 只复用与上次完整扫描指纹一致的索引。重启期间的移动或删除必须触发重扫。
+            if (not force and len(cached) >= FAST_CACHE_MIN and old_stamp
+                    and old_stamp == self._stamp(root)):
+                entries = list(cached.values())
+                self.root = root
+                self.entries = entries
+                self._by_md5 = _resolve_md5_conflicts(entries)
+                self._meta_cache = {}
+                self._audio_cache = {}
+                self._set_audio_cache = {}
+                self.built_at = time.time()
+                self.scanned_files = len(entries)
+                self.reused_files = len(entries)
+                self.hashed_files = 0
+                self.build_ms = (time.time() - started) * 1000
+                self._cache_path = cache_path
+                self._stamp_at = old_stamp
+                self.progress = {"building": False, "scanned": len(entries),
+                                 "entries": len(entries)}
+                _LAST_BUILD = self.built_at
+                return
+
             # 扫描期间页面会轮询这个字典画进度条；结束后保留最后的值，方便前端读到"已完成"
             self.progress = {"building": True, "scanned": 0, "entries": len(self.entries)}
             try:
@@ -425,8 +469,7 @@ class Library:
             self.build_ms = (time.time() - started) * 1000
             self._cache_path = cache_path
             self._stamp_at = self._stamp()
-            if entries:
-                _save_cache_file(cache_path, self)
+            _save_cache_file(cache_path, self)
             _LAST_BUILD = self.built_at
 
     def _tick(self, n: int = 1) -> None:
@@ -518,17 +561,18 @@ class Library:
         return entries, (counts[0], counts[1], counts[2])
 
     # ---- 新鲜度 ---------------------------------------------------------
-    def _stamp(self) -> tuple:
+    def _stamp(self, root: str = "") -> tuple:
         """曲库的指纹，用来判断"该不该重扫"。
 
         必须和 `_sources()` 看同一批目录：只看主根的话，lazer 新下载的图落在
         `files/<x>/<xx>/` 里，`Songs` 一点动静都没有，指纹就一直说"没变化"，
         索引永远不刷新 —— 导入回放也就一直提示"曲库里没有这张谱面"。
         """
-        if not self.root:
+        root = root or self.root
+        if not root:
             return ()
-        marks = [self.root]
-        for path, sniff in self._sources(self.root):
+        marks = [root]
+        for path, sniff in self._sources(root):
             marks.append(_stamp_dir(path, deep=sniff))
         return tuple(marks)
 
@@ -550,7 +594,18 @@ class Library:
     def find(self, md5: str) -> LibraryEntry | None:
         if not md5:
             return None
-        return self._by_md5.get(md5.lower())
+        key = md5.lower()
+        found = self._by_md5.get(key)
+        if found and self.root:
+            try:
+                st = os.stat(long_path(found.path))
+                stale = st.st_size != found.size or st.st_mtime != found.mtime
+            except OSError:
+                stale = True
+            if stale:
+                self.build(self.root, force=True, cache_path=self._cache_path)
+                found = self._by_md5.get(key)
+        return found
 
     # ---- 音频 -----------------------------------------------------------
     def find_audio(self, path: str) -> str:
@@ -751,7 +806,22 @@ def reset_library() -> None:
     """丢掉进程内索引，下次 get_library() 会按新的根重建。
 
     玩家在网页上改了游戏目录后必须调用：否则单例还指着旧目录，
-    新设的路径看起来"不生效"。
+    新设的路径看起来"不生效"。在原单例的锁内就地重置，避免后台扫描与重置
+    互相覆盖缓存文件。
     """
-    global _LIB
-    _LIB = Library()
+    with _LIB._lock:
+        _LIB.root = ""
+        _LIB.entries = []
+        _LIB.built_at = 0.0
+        _LIB.scanned_files = 0
+        _LIB.reused_files = 0
+        _LIB.hashed_files = 0
+        _LIB.build_ms = 0.0
+        _LIB._by_md5 = {}
+        _LIB._meta_cache = {}
+        _LIB._audio_cache = {}
+        _LIB._set_audio_cache = {}
+        _LIB._stamp_at = ()
+        _LIB._cache_path = ""
+        _LIB._skipped = {}
+        _LIB.progress = {"building": False, "scanned": 0, "entries": 0}
