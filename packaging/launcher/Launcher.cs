@@ -35,12 +35,14 @@ static class Launcher
     static string root;
     static string logPath;
     static string portFile;
+    static string[] portCandidates;
 
     [STAThread]
     static int Main(string[] args)
     {
         root = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
         portFile = Path.Combine(root, Path.Combine("app", "_cache"), "port.txt");
+        portCandidates = BuildPortCandidates(root, portFile);
         logPath = Path.Combine(root, Path.Combine("_tools", "_launcher.log"));
 
         bool selfTest = false;
@@ -96,9 +98,12 @@ static class Launcher
             return 0;
         }
 
-        // 2) 清掉上一次的端口记录
-        try { if (File.Exists(portFile)) File.Delete(portFile); }
-        catch { }
+        // 2) 清掉上一次的端口记录（含只读/临时目录回退到的共享缓存目录）
+        for (int i = 0; i < portCandidates.Length; i++)
+        {
+            try { if (File.Exists(portCandidates[i])) File.Delete(portCandidates[i]); }
+            catch { }
+        }
         try { Directory.CreateDirectory(Path.GetDirectoryName(portFile)); }
         catch { }
 
@@ -230,16 +235,41 @@ static class Launcher
         return null;
     }
 
+    // 按 app/paths.py 的回退顺序列出可能的 port.txt：
+    //   1) 本目录 app\_cache\port.txt
+    //   2) %LOCALAPPDATA%\osumania_replay_analyser\port.txt（压缩包直跑时）
+    //   3) %TEMP%\osumania_replay_analyser\port.txt（程序目录只读时）
+    static string[] BuildPortCandidates(string baseDir, string primary)
+    {
+        System.Collections.Generic.List<string> list = new System.Collections.Generic.List<string>();
+        list.Add(primary);
+        string localAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        if (!string.IsNullOrEmpty(localAppData))
+        {
+            list.Add(Path.Combine(Path.Combine(localAppData, AppName), "port.txt"));
+        }
+        string tempDir = Path.GetTempPath();
+        if (!string.IsNullOrEmpty(tempDir))
+        {
+            list.Add(Path.Combine(Path.Combine(tempDir, AppName), "port.txt"));
+        }
+        return list.ToArray();
+    }
+
     static string ReadPortFile()
     {
-        try
+        for (int i = 0; i < portCandidates.Length; i++)
         {
-            if (!File.Exists(portFile)) return "";
-            string t = File.ReadAllText(portFile).Trim();
-            int n;
-            if (t.Length > 0 && t.Length < 6 && int.TryParse(t, out n) && n > 0 && n < 65536) return t;
+            try
+            {
+                string p = portCandidates[i];
+                if (!File.Exists(p)) continue;
+                string t = File.ReadAllText(p).Trim();
+                int n;
+                if (t.Length > 0 && t.Length < 6 && int.TryParse(t, out n) && n > 0 && n < 65536) return t;
+            }
+            catch { }
         }
-        catch { }
         return "";
     }
 
