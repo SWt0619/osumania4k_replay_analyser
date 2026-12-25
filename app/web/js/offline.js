@@ -113,7 +113,7 @@
     });
   }
 
-  document.querySelectorAll("#errorFilters .chip-btn").forEach((btn) => {
+  document.querySelectorAll("#errorFilters .chip-btn[data-cat], #errorFilters .chip-btn[data-sev]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (btn.dataset.sev) {
         errorFilter.severe = !errorFilter.severe;
@@ -128,6 +128,8 @@
       renderErrors();
     });
   });
+  const hideLowBtn = $("btnHideLowConf");
+  if (hideLowBtn) hideLowBtn.hidden = true;
 
   // ---- 页签 ----
   const PANELS = ["overview", "timeline", "errors", "replay", "chart", "details", "about"];
@@ -195,7 +197,13 @@
   let timeMs = 0;
   let playing = false;
   let lastTick = 0;
-  const duration = Math.max(1, data.beatmap.duration);
+  // 绝对时间终点：beatmap.duration 是相对时长（lastObject - firstObject），直接用会截断有前奏的谱面末尾
+  const bmMeta = data.beatmap || {};
+  const duration = Math.max(
+    1,
+    Number(bmMeta.lastObject || 0) + 1500,
+    Number(bmMeta.firstObject || 0) + Number(bmMeta.duration || 0) + 1500
+  );
 
   function ensurePlayer() {
     if (player || !window.ManiaPlayer) return;
@@ -308,7 +316,7 @@
     }
   });
   $("speed").addEventListener("change", () => window.UI.toast("单文件报告不支持变速"));
-  $("audioNote").textContent = "这是离线报告：只有画面，没有原声。要连音频回放请用 启动分析器.vbs 里的在线版。";
+  $("audioNote").textContent = "这是离线报告：只有画面，没有原声。要连音频回放请用 启动分析器.exe 里的在线版。";
 
   // ---- 启动 ----
   switchTab("overview");
