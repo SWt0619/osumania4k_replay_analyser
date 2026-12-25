@@ -52,15 +52,15 @@ from app.core import (  # noqa: E402
     report,
 )
 from app.core.analyze import (  # noqa: E402
-    SUPPORTED_KEYS,
+    ensure_supported,
     AnalyzeError,
     analyze,
     analyze_chart,
     set_msd_cache_path,
-    unsupported_keys_message,
 )
 from app.core.beatmap import long_path, parse_osu_file, parse_osu_text  # noqa: E402
 from app.core.library import (  # noqa: E402
+    _looks_like_osu,
     default_songs_roots,
     get_library,
     last_build_at,
@@ -148,13 +148,13 @@ def stale_code() -> bool:
     """
     return _STALE_WATCHER.stale()
 
-# 站点图标（内联 SVG，省得浏览器每次开页面都在控制台刷一条 favicon 404）
+# 站点图标（内联 SVG，与 logo.svg 保持一致的 osu! 粉圆样式，避免浏览器刷 favicon 404）
 FAVICON = (
     b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
-    b'<rect width="24" height="24" rx="6" fill="#141a33"/>'
-    b'<rect x="6" y="9" width="2.6" height="7" rx="1.3" fill="#7c5cff"/>'
-    b'<rect x="10.7" y="5.5" width="2.6" height="10.5" rx="1.3" fill="#22d3ee"/>'
-    b'<rect x="15.4" y="11" width="2.6" height="5" rx="1.3" fill="#7c5cff"/>'
+    b'<circle cx="12" cy="12" r="11" fill="#ff66aa"/>'
+    b'<circle cx="12" cy="12" r="9.1" fill="none" stroke="#ffffff" stroke-width="1.4" opacity="0.95"/>'
+    b'<polyline points="6.6,13.8 9,12 11,14.5 13.2,10.2 15.2,11.6 17.6,8.4" '
+    b'fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>'
     b'</svg>'
 )
 
@@ -333,7 +333,7 @@ class SessionStore:
 
     def create(self, payload: dict, audio: str, background: str, note_skin: dict | None = None,
                beatmap_path: str = "", beatmap_md5: str = "") -> str:
-        sid = "%x%04x" % (int(time.time() * 1000), int(time.time_ns()) % 0xFFFF)
+        sid = uuid.uuid4().hex
         skin = note_skin or {"columns": [], "lnBody": "", "lnTail": ""}
         now = time.time()
         with self._lock:
@@ -559,7 +559,7 @@ class _AssetMixin(_SessionView):
         if kind in ("lnbody", "lntail"):
             # 长条的身体与尾巴是两套素材：老皮肤只有身体，靠前端自己做兜底
             path = sess.get("lnBody" if kind == "lnbody" else "lnTail") or ""
-            if not path or not os.path.isfile(path):
+            if not path or not os.path.isfile(long_path(path)):
                 return self._error("素材不存在", 404)
             return self._send_range(path)
         if kind.startswith("note"):
@@ -569,16 +569,17 @@ class _AssetMixin(_SessionView):
             cols = sess.get("noteImages") or []
             i = int(idx_txt)
             path = cols[i] if 0 <= i < len(cols) else ""
-            if not path or not os.path.isfile(path):
+            if not path or not os.path.isfile(long_path(path)):
                 return self._error("素材不存在", 404)
             return self._send_range(path)
         path = sess.get("audio") if kind == "audio" else sess.get("background") if kind == "bg" else None
-        if not path or not os.path.isfile(path):
+        if not path or not os.path.isfile(long_path(path)):
             return self._error("媒体文件不存在", 404)
         return self._send_range(path)
 
     def _send_range(self, path: str):
-        size = os.path.getsize(path)
+        real = long_path(path)
+        size = os.path.getsize(real)
         ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
         bounds = _range_bounds(self.headers.get("Range"), size)
         if bounds is None:
@@ -599,7 +600,7 @@ class _AssetMixin(_SessionView):
             self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
         self.end_headers()
         try:
-            with open(path, "rb") as f:
+            with open(real, "rb") as f:
                 f.seek(start)
                 remaining = length
                 chunk = 256 * 1024
@@ -609,7 +610,7 @@ class _AssetMixin(_SessionView):
                         break
                     self.wfile.write(data)
                     remaining -= len(data)
-        except (BrokenPipeError, ConnectionAbortedError):
+        except CLIENT_GONE:
             pass
 
     def _send_download(self, path: str, name: str, job_id: str = ""):
@@ -693,6 +694,17 @@ class _ApiMixin(_SessionView):
             return self._error("dan 必须是数字")
         if not key:
             return self._error("缺少回放标识")
+        sid = _field(req, "session")
+        if sid:
+            session = self._session(sid)
+            result = (session or {}).get("analysis") or {}
+            if (result.get("historySkipped") or result.get("historyReadOnly")
+                    or (result.get("replay") or {}).get("key") != key):
+                return self._error("此会话不允许回填历史成绩", 409)
+        if value is None:
+            label = _field(req, "label")
+            if label.lower().startswith("intro "):
+                value = dan.from_label(label)
         old = (history.get(key) or {}).get("dan_value")
         # 面图的标签是 "Reform 8 mid || LN 6 mid"：后半段单独换算成面条段位存起来，
         # LN 专区的 B50 要用它折算。拿不到就传空，保留库里原来的值。
@@ -866,14 +878,16 @@ class _ApiMixin(_SessionView):
         for e in hits:
             try:
                 bm = parse_osu_file(e.path)
-            except Exception as e:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 # 单张谱面坏了不该让整次搜索失败，但也不能悄悄消失 ——
                 # 之前这里只 continue，用户只会觉得"曲库里怎么没这张图"。
-                log("[search] 跳过解析失败的谱面：%s（%s）" % (os.path.basename(e.path), e))
+                log("[search] 跳过解析失败的谱面：%s（%s）" % (os.path.basename(e.path), exc))
                 continue
             # 非 4K 的谱面不进列表：选了也会在分析时被拒，列出来只是让人白点一次。
             # 但要如实告诉用户"隐藏了几张"，否则会以为曲库里没有这张图。
-            if bm.keys != SUPPORTED_KEYS:
+            try:
+                ensure_supported(bm)
+            except AnalyzeError:
                 hidden += 1
                 continue
             out.append(
@@ -902,8 +916,10 @@ class _ApiMixin(_SessionView):
             return self._error("这份谱面里没有任何物件，确认一下选的是不是 mania 难度")
         # 键数在"选谱面"这一步就挡住：等回放重新上传一遍再报错太绕，
         # 而且用户多半是选错了同一图集里的 7K 难度。
-        if bm.keys != SUPPORTED_KEYS:
-            return self._error(unsupported_keys_message(bm))
+        try:
+            ensure_supported(bm)
+        except AnalyzeError as exc:
+            return self._error(str(exc))
         return self._json(
             {
                 "ok": True,
@@ -1068,10 +1084,10 @@ class _ApiMixin(_SessionView):
             if not sess:
                 return self._error("会话已过期，请重新分析", 404)
             path = sess.get("beatmapPath") or ""
-        if not path or not os.path.isfile(path):
+        if not path or not os.path.isfile(long_path(path)):
             return self._error("找不到这张谱面的文件，无法估算段位", 404)
         try:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
+            with open(long_path(path), "r", encoding="utf-8", errors="replace") as f:
                 text = f.read()
         except OSError as e:
             return self._error("读取谱面失败：%s" % e, 500)
@@ -1103,7 +1119,8 @@ class _ApiMixin(_SessionView):
                               title=(qs.get("title") or [""])[0],
                               ident=(qs.get("id") or [""])[0],
                               seq=_card_seq(paths.CARD_DIR),
-                              judge=(qs.get("judge") or [""])[0])
+                              judge=(qs.get("judge") or [""])[0],
+                              scope=(qs.get("scope") or [""])[0])
         else:
             # 老前端只传 name，保留这条路径，升级到一半也不会存不进去
             name = _card_file_name((qs.get("name") or [""])[0])
@@ -1169,12 +1186,10 @@ class _AnalyzeApiMixin(_SessionView):
         replay_path = _write_temp(tmp_dir, ".osr", replay_bytes)
 
         beatmap_path = None
-        # 允许直接指定曲库里的 .osu 路径（本机工具，只校验后缀与存在性）
+        # 允许直接指定曲库里的谱面路径（含 lazer files 下无扩展名的哈希谱面文件）
         requested_path = _field(req, "beatmapPath")
         if requested_path:
-            # 用 long_path 判存在：真实曲库里确实有超过 260 字符的路径，
-            # 直接 isfile 会把工具自己刚索引到的谱面判成"不存在"
-            if not requested_path.lower().endswith(".osu") or not os.path.isfile(long_path(requested_path)):
+            if not _valid_beatmap_path(requested_path):
                 return self._error("指定的谱面路径无效：%s" % requested_path)
             beatmap_path = requested_path
 
@@ -1323,7 +1338,7 @@ class _AnalyzeApiMixin(_SessionView):
             beatmap_path = _write_temp(os.path.join(CACHE_DIR, "uploads"), ".osu", bm_bytes)
         requested_path = _field(req, "beatmapPath")
         if requested_path:
-            if not requested_path.lower().endswith(".osu") or not os.path.isfile(long_path(requested_path)):
+            if not _valid_beatmap_path(requested_path):
                 return self._error("指定的谱面路径无效：%s" % requested_path)
             beatmap_path = requested_path
 
@@ -1473,9 +1488,30 @@ def _cut_media(text: str, path: str) -> tuple[str, str, str]:
             audio = audio_fetch.cached_audio(CACHE_DIR, md5)
         except Exception:  # noqa: BLE001
             audio = ""
-    if not audio or not os.path.isfile(audio):
+    if not audio or not os.path.isfile(long_path(audio)):
         return "", bg_path, bg_name
     return audio, bg_path, bg_name
+
+
+def _valid_beatmap_path(path: str) -> bool:
+    """校验手动指定的曲库谱面路径：支持普通 .osu 以及 lazer 无扩展名的哈希谱面。"""
+    if not path or not os.path.isfile(long_path(path)):
+        return False
+    if path.lower().endswith(".osu"):
+        return True
+    # lazer 的 files 库按内容哈希命名（无扩展名），通过文件头确认确实是谱面文本
+    return not os.path.splitext(path)[1] and _looks_like_osu(path)
+
+
+def _safe_zip_relpath(name: str) -> str:
+    """净化写进 .osz 压缩包的相对路径，挡掉绝对路径与 `..` 目录穿越。"""
+    norm = str(name or "").replace("\\", "/").lstrip("/")
+    if not norm or re.match(r"^[a-zA-Z]:", norm):
+        return ""
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return ""
+    return "/".join(parts)
 
 
 def _card_file_name(name: str) -> str:
@@ -1530,14 +1566,15 @@ _JUDGE_TAGS = {"v1": "SV1", "v2": "SV2"}
 
 
 def _card_name(kind: str, title: str = "", ident: str = "", seq: int = 1,
-               today: str = "", judge: str = "") -> str:
-    """按类型拼文件名：成绩卡「序号_曲名_SV1|SV2_日期」，B50「B50_玩家_日期」。
+               today: str = "", judge: str = "", scope: str = "") -> str:
+    """按类型拼文件名：成绩卡「序号_曲名_SV1|SV2_日期」，B50「B50_玩家_日期」（面条为 LN_B50_…）。
 
     日期默认取本机当天，测试可以传 today 固定下来。
     """
     date = today or time.strftime("%Y-%m-%d")
     if kind == "b50":
-        name = "B50_%s_%s.png" % (_card_text(ident, "玩家"), date)
+        prefix = "LN_B50" if (scope or "").strip().lower() == "ln" else "B50"
+        name = "%s_%s_%s.png" % (prefix, _card_text(ident, "玩家"), date)
     else:
         parts = ["%03d" % max(1, int(seq)), _card_text(title, "成绩")]
         tag = _JUDGE_TAGS.get((judge or "").strip().lower(), "")
@@ -1605,6 +1642,11 @@ class _PracticeMixin(_SessionView):
         payload = sess.get("analysis") or {}
         if not payload:
             return self._error("这份会话没有分析结果", 409)
+        mode = str(req.get("mode") or (payload.get("judge") or {}).get("default") or "v1")
+        modes = payload.get("modes") or {}
+        if mode not in modes and (modes or mode != "v1"):
+            return self._error("该回放不支持所选判定口径")
+        payload = {**payload, **modes.get(mode, {}), "judgeMode": mode}
         label = str(req.get("label") or "").strip()
         value = dan.from_label(label) if label else None
         acc_v1 = payload.get("accuracyV1")
@@ -1615,7 +1657,10 @@ class _PracticeMixin(_SessionView):
         return self._json({
             "ok": True,
             "label": label,
+            "mode": mode,
+            "session": req.get("session"),
             "dan": value,
+            "evaluation": ev,
             "simple": bool(ev.get("simple")),
             "playalong": bool(ev.get("playalong")),
             # 段位跨过 3.6 这条线时整份评价会换写法（简易 / 完整），
@@ -1634,14 +1679,14 @@ class _PracticeMixin(_SessionView):
         if not sess:
             return self._error("会话已过期，请重新分析", 404)
         path = sess.get("beatmapPath") or ""
-        if not path or not os.path.isfile(path):
+        if not path or not os.path.isfile(long_path(path)):
             return self._error("找不到这张谱面的文件", 404)
         try:
             t0, t1, rate, full = _cut_params(req)
         except ValueError as e:
             return self._error(str(e), 400)
         try:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
+            with open(long_path(path), "r", encoding="utf-8", errors="replace") as f:
                 text = f.read()
         except OSError as e:
             return self._error("读取谱面失败：%s" % e, 500)
@@ -1651,6 +1696,10 @@ class _PracticeMixin(_SessionView):
             return self._error(str(e), 400)
 
         audio, bg_path, bg_name = _cut_media(text, path)
+        # 优先复用会话里已经解析出来的音频（含跨同图集借来的音频和刚在线补上的音频）
+        sess_audio = sess.get("audio") or ""
+        if sess_audio and os.path.isfile(long_path(sess_audio)):
+            audio = sess_audio
         if not audio:
             return self._error("这张谱面的音频不在本地，无法变速；先在设置里补一次音频再试", 409)
 
@@ -1675,7 +1724,7 @@ class _PracticeMixin(_SessionView):
         if not item:
             return self._error("这次生成的练习谱面已过期，请重新生成", 404)
         try:
-            with open(item["audio"], "rb") as f:
+            with open(long_path(item["audio"]), "rb") as f:
                 body = f.read()
         except OSError as e:
             return self._error("读取音频失败：%s" % e, 500)
@@ -1695,12 +1744,13 @@ class _PracticeMixin(_SessionView):
         meta = item["meta"]
         buf = io.BytesIO()
         bg_path, bg_name = item.get("bg") or ("", "")
+        safe_bg = _safe_zip_relpath(bg_name)
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
             z.writestr(meta["fileName"][:-4] + ".osu", item["text"].encode("utf-8"))
             z.writestr(meta["audioName"], wav)
             # 背景图跟着一起打包，否则游戏里这张图是一片底色（谱面那行 Events 还指着它）
-            if bg_name and bg_path and os.path.isfile(bg_path):
-                z.write(bg_path, bg_name)
+            if safe_bg and bg_path and os.path.isfile(long_path(bg_path)):
+                z.write(long_path(bg_path), safe_bg)
         body = buf.getvalue()
         log("[practice] 打包 %s（%.1f MB）" % (meta["fileName"], len(body) / 1048576.0))
         self._send(200, body, "application/octet-stream")
@@ -1750,14 +1800,17 @@ class _ChunkUploadMixin:
         idx = (qs.get("i") or ["0"])[0]
         if not sid or not idx.isdigit():
             return self._error("分片参数无效")
+        idx_num = int(idx)
+        if idx_num >= 4096:
+            return self._error("分片序号超出上限")
         body = self._read_body(CHUNK_MAX + 1024)
         if not body:
             return self._error("分片内容为空")
         d = os.path.join(CHUNK_DIR, sid)
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, "%05d.part" % int(idx)), "wb") as f:
+        with open(os.path.join(d, "%05d.part" % idx_num), "wb") as f:
             f.write(body)
-        return self._json({"ok": True, "i": int(idx), "bytes": len(body)})
+        return self._json({"ok": True, "i": idx_num, "bytes": len(body)})
 
     @staticmethod
     def _collect_chunks(directory: str) -> tuple[list[str], str]:
@@ -2169,7 +2222,7 @@ def _resolve_media(payload: dict, beatmap_path: str | None, songs_root: str | No
         if not audio:
             # 曲库里没有，但之前在线补过一份的话，直接拿来用 —— 第二次打开这张图
             # 就不需要再走一次「先无声、再等前端补」的来回
-            md5 = (payload.get("replay") or {}).get("beatmapMd5") or ""
+            md5 = (payload.get("beatmap") or {}).get("md5") or ""
             audio = audio_fetch.cached_audio(CACHE_DIR, md5) or ""
         if not audio:
             log("[analyze] 没找到音频：谱面目录 %s 里没有同捆音频文件" % os.path.dirname(bm_path))
@@ -2247,7 +2300,7 @@ def _is_fallback_dan(session: dict, value) -> bool:
         current = float(value)
     except (TypeError, ValueError):
         return False
-    if not msd_value or current <= 0:
+    if not msd_value or current == 0:
         return False
     try:
         fallback = float((dan.estimate(msd_value) or {}).get("dan"))
@@ -2352,26 +2405,19 @@ def _analyze_and_store(replay_path: str, beatmap_path: str | None,
     resolved_bm = beatmap_path or _resolve_bm(payload, songs_root)
     sid = SESSIONS.create(payload, audio, background, note_skin,
                           beatmap_path=resolved_bm or "",
-                          beatmap_md5=(payload.get("replay") or {}).get("beatmapMd5") or "")
+                          beatmap_md5=(payload.get("beatmap") or {}).get("md5") or "")
     payload["session"] = sid
-    # 回放本体也留一份（`_cache/replays/<回放MD5>.osr`）：成长页的 B50 点开时要靠它重放。
-    # .osr 只有几十 KB，写失败也不影响分析，所以不看返回值。
-    replay_info = payload.get("replay") or {}
-    replay_store.save(str(replay_info.get("replayMd5") or replay_info.get("fileHash") or ""),
-                      replay_path)
-    # 每局摘要落一份本地存档（`_cache/history.db`）。这一层只存不分析，
-    # 写失败也不影响本次分析，所以走 record_safely。
-    # 返回值要带给页面：段位变动要拿"库里有没有这一局"当基线，
-    # 新建那行的 dan_value 只是 MSD 兜底，不是上一版估算值。
-    #
-    # 配错图（MD5 对不上）的不记账：那种结果通常是一整排漏接，进了历史会污染
-    # 成长页和「本图走势」，而且下次正确导入同一份回放还会撞上这条脏记录。
-    mismatch = bool(payload.get("md5Mismatch"))
-    if store and not mismatch:
+    info = payload.get("replay") or {}
+    reason = ("truncated" if payload.get("truncated") or info.get("truncated") else
+              "mismatch" if payload.get("md5Mismatch") else "")
+    payload["historySkipped"] = bool(reason)
+    payload["historySkipReason"] = reason
+    payload["historyReadOnly"] = not store
+    payload["historyNew"] = False
+    if store and not reason:
+        key = info.get("key") or info.get("replayMd5") or info.get("fileHash") or ""
+        replay_store.save(str(key), replay_path)
         payload["historyNew"] = bool(history.record_safely(payload))
-    else:
-        payload["historyNew"] = False
-    payload["historySkipped"] = bool(mismatch and store)
     cols = note_skin.get("columns") or []
     payload["media"] = {
         "audio": bool(audio),
@@ -2503,12 +2549,18 @@ def _clean_chunks() -> None:
         if os.path.isdir(CHUNK_DIR):
             for name in os.listdir(CHUNK_DIR):
                 d = os.path.join(CHUNK_DIR, name)
-                for fn in os.listdir(d):
+                if not os.path.isdir(d):
                     try:
-                        os.remove(os.path.join(d, fn))
+                        os.remove(d)
                     except OSError:
                         pass
+                    continue
                 try:
+                    for fn in os.listdir(d):
+                        try:
+                            os.remove(os.path.join(d, fn))
+                        except OSError:
+                            pass
                     os.rmdir(d)
                 except OSError:
                     pass
@@ -2544,11 +2596,15 @@ def _clean_chunks() -> None:
 
 
 def _probe_port(port: int) -> bool:
-    """这个端口上是不是已经跑着本程序（而不是别的什么服务）。"""
+    """这个端口上是不是已经跑着本程序（而不是别的什么服务）。
+
+    显式绕开系统代理：本机回环走代理时会被代理吞掉或超时，导致重复启动实例。
+    """
     if port <= 0:
         return False
     try:
-        with urllib.request.urlopen("http://127.0.0.1:%d/api/health" % port, timeout=0.5) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open("http://127.0.0.1:%d/api/health" % port, timeout=0.5) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
     except Exception:  # noqa: BLE001 - 连不上、超时、返回不是 JSON，都当"不是本程序"
         return False
