@@ -48,6 +48,7 @@ _state = {
     "presses": 0,
 }
 _lock = threading.Lock()
+_op_lock = threading.Lock()
 _stop = threading.Event()
 _thread: threading.Thread | None = None
 
@@ -85,21 +86,24 @@ def parse_combo(combo: str) -> tuple[int, int, str]:
     return mods, vk, pretty
 
 
-def _loop(mods: int, vk: int, callback) -> None:
+def _loop(mods: int, vk: int, callback,
+          ready: threading.Event, stop_ev: threading.Event) -> None:
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     if not user32.RegisterHotKey(None, HOTKEY_ID, mods | MOD_NOREPEAT, vk):
         with _lock:
             _state["ok"] = False
             _state["error"] = "注册失败（错误码 %s），这个组合可能被别的程序占用了" % ctypes.get_last_error()
+        ready.set()
         return
     with _lock:
         _state["ok"] = True
         _state["error"] = ""
         _state["since"] = time.time()
+    ready.set()
 
     msg = wintypes.MSG()
     try:
-        while not _stop.is_set():
+        while not stop_ev.is_set():
             if user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
                 if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
                     with _lock:
@@ -114,37 +118,42 @@ def _loop(mods: int, vk: int, callback) -> None:
     finally:
         user32.UnregisterHotKey(None, HOTKEY_ID)
         with _lock:
-            _state["ok"] = False
+            if _stop is stop_ev:
+                _state["ok"] = False
 
 
 def start(callback, combo: str = "Shift+F2") -> tuple[bool, str]:
     """注册热键并起后台线程。返回（是否成功, 错误说明）。"""
-    global _thread
+    global _thread, _stop
     if sys.platform != "win32":
         return False, "全局热键目前只在 Windows 上实现"
-    try:
-        mods, vk, pretty = parse_combo(combo)
-    except ValueError as e:
+    with _op_lock:
+        try:
+            mods, vk, pretty = parse_combo(combo)
+        except ValueError as e:
+            with _lock:
+                _state.update(ok=False, error=str(e), combo=str(combo))
+            return False, str(e)
+        if _thread is not None and _thread.is_alive():
+            with _lock:
+                _state["combo"] = pretty
+            return True, ""
+        stop_ev = threading.Event()
+        ready = threading.Event()
+        _stop = stop_ev
         with _lock:
-            _state.update(ok=False, error=str(e), combo=str(combo))
-        return False, str(e)
-    with _lock:
-        _state["combo"] = pretty
-    if _thread is not None and _thread.is_alive():
-        return True, ""
-    _stop.clear()
-    _thread = threading.Thread(target=_loop, args=(mods, vk, callback),
-                               name="quick-hotkey", daemon=True)
-    _thread.start()
-    # 等一下注册结果：注册失败时上层要能立刻提示用户
-    for _ in range(20):
-        time.sleep(0.05)
+            _state["combo"] = pretty
+            _state["ok"] = False
+            _state["error"] = ""
+        _thread = threading.Thread(target=_loop, args=(mods, vk, callback, ready, stop_ev),
+                                   name="quick-hotkey", daemon=True)
+        _thread.start()
+        if not ready.wait(timeout=1.5):
+            return False, "热键线程没有就绪"
         with _lock:
             if _state["ok"]:
                 return True, ""
-            if _state["error"]:
-                return False, _state["error"]
-    return False, "热键线程没有就绪"
+            return False, _state["error"] or "热键注册失败"
 
 
 def stop(clear_combo: bool = False) -> None:
@@ -154,13 +163,15 @@ def stop(clear_combo: bool = False) -> None:
     否则设置页会把刚清空的输入框又填回旧值。
     """
     global _thread
-    _stop.set()
-    if _thread is not None:
-        _thread.join(timeout=1.0)
-        _thread = None
-    if clear_combo:
-        with _lock:
-            _state["combo"] = ""
+    with _op_lock:
+        _stop.set()
+        if _thread is not None:
+            _thread.join(timeout=1.0)
+            _thread = None
+        if clear_combo:
+            with _lock:
+                _state["combo"] = ""
+                _state["error"] = ""
 
 
 def status() -> dict:
