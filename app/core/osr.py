@@ -16,7 +16,9 @@ bit0 = 第 1 列 …… 与第 4 段的按键状态无关。y 字段无意义。
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import lzma
 import math
 import struct
@@ -66,6 +68,12 @@ class Replay:
     truncated: bool = False             # 压缩块被截断/写坏，只解出前面一部分
     has_score_info: bool = False
     score_info: dict | None = None      # lazer 导出时附带的 JSON（判定统计等）
+
+    file_hash: str = ""
+
+    @property
+    def key(self) -> str:
+        return valid_replay_md5(self.replay_md5) or self.file_hash
 
     # ---- 便捷 -----------------------------------------------------------
     @property
@@ -371,7 +379,7 @@ class _Reader:
             if shift > 35:
                 raise OsrError("字符串长度异常（文件结构损坏，可能不是完整的 .osr）")
 
-    def string(self) -> str:
+    def string(self, max_len: int = 8192) -> str:
         """osu 的字符串是「1 字节类型标记 + 7bit 长度 + UTF-8」。
 
         类型标记来自 `SerializationWriter.Write(string)`：非 null 写 `ObjType.StringType`（=0x0B），
@@ -384,7 +392,7 @@ class _Reader:
         n = self.uleb()
         if n == 0:
             return ""
-        if n > 8192:
+        if n > max_len:
             raise OsrError("字符串长度异常（%d 字节），可能不是 .osr 文件" % n)
         return self._take(n).decode("utf-8", errors="replace")
 
@@ -592,7 +600,8 @@ def _read_header(r: _Reader) -> _Header:
         max_combo = r.u16()
         perfect = bool(r.byte())
         mods = r.i32()
-        _hp = r.string()
+        # 血条曲线在长曲/段位马拉松回放里很容易超过 8 KB（每 ~1 秒一段），单独放宽上限
+        _hp = r.string(max_len=2 * 1024 * 1024)
         ticks = r.i64()
         compressed = r.byte_array(mark_truncated=True)
     except OsrError:
@@ -658,6 +667,11 @@ def _decode_replay_block(compressed: bytes, declared_truncated: bool) -> tuple[l
     return frames, truncated
 
 
+def valid_replay_md5(raw: str) -> str:
+    key = str(raw or "").strip().lower()
+    return key if re.fullmatch(r"[a-f0-9]{32}", key) and key != "0" * 32 else ""
+
+
 def parse_osr(path: str) -> Replay:
     with open(long_path(path), "rb") as f:
         data = f.read()
@@ -704,6 +718,7 @@ def parse_osr(path: str) -> Replay:
         truncated=truncated,
         has_score_info=has_score_info,
         score_info=score_info,
+        file_hash=hashlib.sha1(data).hexdigest()[:16],
     )
 
 
@@ -732,14 +747,27 @@ def read_replay_key(path: str) -> tuple[str, str] | None:
     lazer 扩展块（这里根本不解它）。
     """
     try:
-        # 头只有两百来字节，读 64 KB 足够；帧数据不解压，扫目录时几百份也不会卡。
+        # 两个 MD5 都在文件最前面（跳过 1 字节 mode + 4 字节 version 即是 beatmap_md5 / player / replay_md5），
+        # 不必读到后面的血条曲线和压缩帧，既省 IO 也不会被超长马拉松图的血条截断。
         with open(long_path(path), "rb") as f:
             data = f.read(65536)
-        head = _read_header(_Reader(data))
+        r = _Reader(data)
+        r.byte()
+        r.i32()
+        beatmap_md5 = r.string()
+        _player = r.string()
+        replay_md5 = r.string()
+        key = valid_replay_md5(replay_md5)
+        if not key:
+            checksum = hashlib.sha1()
+            with open(long_path(path), "rb") as f:
+                for chunk in iter(lambda: f.read(65536), b""):
+                    checksum.update(chunk)
+            key = checksum.hexdigest()[:16]
     except (OSError, OsrError):
         return None
-    return (str(head.replay_md5 or "").strip().lower(),
-            str(head.beatmap_md5 or "").strip().lower())
+    return (key,
+            str(beatmap_md5 or "").strip().lower())
 
 
 def extract_events(frames: list[RawFrame]) -> tuple[list[PressEvent], list[ReleaseEvent]]:
