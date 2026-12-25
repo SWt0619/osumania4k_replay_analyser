@@ -71,7 +71,7 @@
     diff.className = "pg-cell-diff";
     diff.textContent = p.difficulty || "";
     const acc = document.createElement("span");
-    acc.className = "pg-cell-acc" + (Number(p.acc) < 96 ? " is-low" : "");
+    acc.className = "pg-cell-acc" + (Number(p.acc) < (pgState.scope === "ln" ? 97 : 96) ? " is-low" : "");
     acc.textContent = Number(p.acc || 0).toFixed(2) + "%";
     body.append(title, diff, acc);
 
@@ -113,18 +113,23 @@
   }
 
   // 点开某一局：服务端找回 .osr 重跑分析，成功后直接铺到总览页。
+  let historyReplaySeq = 0;
   async function openHistoryReplay(key) {
     if (!key) return;
+    const seq = ++historyReplaySeq;
     const id = "history-replay";
     window.UI.tasks.start(id, "正在找回这份回放…");
     try {
       const data = await window.API.historyReplay(key);
+      if (seq !== historyReplaySeq) return;
       window.UI.tasks.update(id, { label: "正在还原这一局的分析…" });
       await App.renderAnalysis(data);
+      if (seq !== historyReplaySeq) return;
       App.switchTab("overview");
       window.scrollTo({ top: 0, behavior: "smooth" });
       window.UI.tasks.end(id, { label: "已打开", after: 600 });
     } catch (err) {
+      if (seq !== historyReplaySeq) return;
       const msg = (err && err.message) || "回放不存在";
       window.UI.tasks.end(id, { error: true, message: msg });
       window.UI.toast(msg, true);
@@ -202,6 +207,8 @@
     // 每次重绘都收起展开面：数据可能变了，留着旧的会误导
     pgState = { open: null, data: data, scope: pgState.scope || "rc" };
     if ($("pgGrid")) $("pgGrid").hidden = true;
+    if ($("pgGridHint")) $("pgGridHint").hidden = true;
+    if ($("pgHeroHint")) $("pgHeroHint").textContent = "点这里看计入评估的 50 局";
     if ($("pgSkillGrid")) $("pgSkillGrid").hidden = true;
     if ($("pgSkillNote")) $("pgSkillNote").hidden = true;
 
@@ -377,6 +384,7 @@
       const tip = ["LN / Hybrid 计入 " + ln.count + " 局"];
       if (ln.lowAcc) tip.push("低于 91% 的 " + ln.lowAcc + " 局已排除");
       if (ln.duplicates) tip.push("同一张谱面只取最好一局（合并 " + ln.duplicates + " 局）");
+      if (ln.noAccuracyV2) tip.push(ln.noAccuracyV2 + " 局待补 V2 准确率");
       if (ln.noDan) tip.push(ln.noDan + " 局缺面条段位，重新导入后才会算进来");
       tip.push("v2 口径：97% 不加不减，91% 扣满 1.5 段，100% 加满 1.5 段");
       $("pgSample").textContent = ln.count + " / " + denom + " 局（v2 口径）";
@@ -394,7 +402,13 @@
     const hint = $("pgHint");
     if (hint) {
       hint.className = "pg-hint";
-      if (!ln.count) {
+      if (ln.noAccuracyV2 || ln.noDan) {
+        const missing = [];
+        if (ln.noAccuracyV2) missing.push(ln.noAccuracyV2 + " 局待补 V2 准确率");
+        if (ln.noDan) missing.push(ln.noDan + " 局待补 LN 段位");
+        hint.textContent = missing.join("，") + "。可重新导入完整回放补齐。";
+        hint.classList.add("warn");
+      } else if (!ln.count) {
         hint.textContent = "还没有 LN / Hybrid 的记录。打过面条图并导入回放后，会自动出现在这里。";
         hint.classList.add("warn");
       } else if (!visible) {
