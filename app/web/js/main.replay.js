@@ -10,69 +10,51 @@
   // 两路回放并排同步播放：左边是当前分析的回放（主），右边是上传的标杆（辅助）。
   // 只在"同一张谱面 + 同样 mods/倍率"时才允许对比 —— 否则分差/acc 差没有意义。
 
-  // V1 计分的判定表（与后端 analyze.py 的 V1_SCORE_TABLE 一致）
-  const V1_W = [1, 1, 2 / 3, 1 / 3, 1 / 6, 0];          // acc 权重
-  const V1_HV = [320, 300, 200, 100, 50, 0];
-  const V1_HVB = [32, 32, 16, 8, 4, 0];
-  const V1_HB = [2, 1, 0, 0, 0, 0];
-  const V1_HP = [0, 0, 8, 24, 44, Infinity];
-
-  // 当前判定口径下的判定码（0..5）。后端把两套都放在同一条 note 上：
-  // j 是 V1，j2 是 V2，播放器与实时前缀和都从这里取。
-  function jCodeOf(note) {
-    const v = App.state.judgeMode === "classic"
-      ? note.jc
-      : (App.state.judgeMode === "v2" ? note.j2 : note.j);
-    return v >= 0 && v <= 5 ? v | 0 : 5;
-  }
-
-  // 把一份 notes 折成前缀和：任意时刻 t 都能 O(log n) 拿到累计 acc 与累计分
-  function buildProgress(notes) {
-    const n = notes.length;
+  // 由后端按实际判定时刻提供 [时间, 六档代码, 累计分, 跨客户端对比分]。
+  // 头尾分别计数。连击点和断条已用于算分，不占准确率分母。
+  function buildProgress(view, crossClient = false) {
+    const mode = view.judgeMode || state.judgeMode || "v1";
+    const events = view.progress || [];
+    const n = events.length;
     if (!n) return null;
-    const unit = 1000000 * 0.5 / n;
+    const values = [mode === "v1" ? 300 : 305, 300, 200, 100, 50, 0];
     const ts = new Float64Array(n);
-    const accW = new Float64Array(n);
+    const acc = new Float64Array(n);
     const score = new Float64Array(n);
-    // 逐判定的累计个数（6 档），对比时用来显示"MAX −x / 300 +x"这种细节差
-    const counts = [0, 1, 2, 3, 4, 5].map(() => new Float64Array(n));
-    const run = [0, 0, 0, 0, 0, 0];
-    let bonus = 100;
-    let w = 0;
-    let s = 0;
-    for (let i = 0; i < n; i += 1) {
-      const c = jCodeOf(notes[i]);
-      run[c] += 1;
-      for (let k = 0; k < 6; k += 1) counts[k][i] = run[k];
-      if (c === 5) bonus = 0;
-      else bonus = Math.min(100, Math.max(0, bonus + V1_HB[c] - V1_HP[c]));
-      s += unit * (V1_HV[c] / 320) + unit * (V1_HVB[c] * Math.sqrt(bonus) / 320);
-      w += V1_W[c];
-      ts[i] = notes[i].t;
-      accW[i] = w;
-      score[i] = s;
+    const counts = values.map(() => new Uint32Array(n));
+    const run = values.map(() => 0);
+    let sum = 0;
+    for (let i = 0; i < n; ++i) {
+      const [at, code, pts, shared] = events[i];
+      ts[i] = at;
+      score[i] = crossClient && Number.isFinite(shared) ? shared : pts;
+      run[code] += 1;
+      sum += values[code];
+      acc[i] = sum / (values[0] * (i + 1)) * 100;
+      for (let k = 0; k < 6; ++k) counts[k][i] = run[k];
     }
-    return { ts, accW, score, counts, total: n };
+    return { ts, acc, score, counts, total: n };
   }
 
-  // 取"打到 t 为止"的累计值（t 之前最后一个物件）
   function progressAt(prog, t) {
-    if (!prog) return { acc: 0, score: 0, done: 0, counts: [0, 0, 0, 0, 0, 0] };
-    const ts = prog.ts;
     let lo = 0;
-    let hi = ts.length;
+    let hi = prog ? prog.ts.length : 0;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if (ts[mid] <= t) lo = mid + 1;
+      if (prog.ts[mid] <= t) lo = mid + 1;
       else hi = mid;
     }
-    if (lo === 0) return { acc: 0, score: 0, done: 0, counts: [0, 0, 0, 0, 0, 0] };
-    return {
-      acc: (prog.accW[lo - 1] / prog.total) * 100,
-      score: prog.score[lo - 1],
-      done: lo,
-      counts: [0, 1, 2, 3, 4, 5].map((k) => prog.counts[k][lo - 1]),
-    };
+    if (!lo) return { acc: null, score: 0, done: 0, counts: [0, 0, 0, 0, 0, 0] };
+    return { acc: prog.acc[lo - 1], score: prog.score[lo - 1], done: lo,
+      counts: prog.counts.map((col) => col[lo - 1]) };
+  }
+
+  function compareProgress(other) {
+    const shared = other.judgeModel !== state.data.judgeModel && state.judgeMode !== "v1";
+    state.prog1 = buildProgress(state.data, shared);
+    state.prog2 = buildProgress(other, shared);
+    state.sharedScore = shared;
+    nowSig = "";
   }
 
   function closeCompare() {
@@ -86,6 +68,9 @@
     }
     App.state.compare = null;
     App.state.prog2 = null;
+    App.state.sharedScore = false;
+    if (App.state.data) App.state.prog1 = buildProgress(App.state.data);
+    nowSig = "";
     const slot2 = $("pfSlot2");
     if (slot2) slot2.hidden = true;
     const wrap = $("playfieldWrap");
@@ -100,7 +85,8 @@
 
   async function startCompare(file) {
     if (!file || !App.state.data) return;
-    const ref = App.state.data.replay || {};
+    const current = App.state.data;
+    const ref = current.replay || {};
     let data2;
     try {
       window.UI.loading(true, "正在分析对比回放…");
@@ -114,6 +100,11 @@
     }
 
     // 两个必要条件：同一张谱面；同样 mods + 倍率
+    if (App.state.data !== current) return;
+    if (!data2.modes || !data2.modes[state.judgeMode]) {
+      window.UI.toast("两份回放没有共同的当前口径，请切换到 V1 或 V2", true);
+      return;
+    }
     const ref2 = data2.replay || {};
     if (!ref2.beatmapMd5 || ref2.beatmapMd5 !== ref.beatmapMd5) {
       window.UI.toast("不是同一张谱面，无法对比", true);
@@ -128,8 +119,8 @@
 
     closeCompare();
     App.state.compare = data2;
-    App.state.prog1 = buildProgress(App.state.data.notes || []);
-    App.state.prog2 = buildProgress(data2.notes || []);
+    const other = App.viewOf(data2, state.judgeMode);
+    compareProgress(other);
 
     const slot2 = $("pfSlot2");
     if (slot2) slot2.hidden = false;
@@ -153,9 +144,7 @@
     });
     App.state.player2.load({
       keys: data2.beatmap.keys,
-      notes: App.state.judgeMode === "v2"
-        ? (data2.notes || []).map((n) => Object.assign({}, n, { j: n.j2 }))
-        : data2.notes,
+      notes: other.notes,
       firstObject: data2.beatmap.firstObject,
       lastObject: data2.beatmap.lastObject,
     });
@@ -250,7 +239,11 @@
   function selectError(payload) {
     if (App.isPlayalongActive && App.isPlayalongActive()) return;
     if (!payload || !payload.note) return;
-    const err = findErrorAt(payload.note.t, payload.note.c);
+    const note = payload.note;
+    const first = findErrorAt(note.t, note.c);
+    const tail = note.h != null && findErrorAt(note.h, note.c);
+    const err = tail && (!first || Math.abs(currentTimeMs() - note.h) < Math.abs(currentTimeMs() - note.t))
+      ? tail : first;
     if (!err) {
       clearSelection();
       return;
@@ -261,7 +254,7 @@
     }
     if (App.state.playing) pause();   // 播放中物件一直在滚，钉住才看得清
     App.state.selectedError = err;
-    if (App.state.player && App.state.player.setSelected) App.state.player.setSelected(err.t, err.column);
+    if (App.state.player && App.state.player.setSelected) App.state.player.setSelected(err.headTime ?? err.t, err.column);
     repaintPlayer();
     updateNowPanel(currentTimeMs());
     revealErrorRow(err);
@@ -297,6 +290,7 @@
     const on = App.state.hitsoundMode !== "off";
     const hs = on ? ensureHitsound() : hitsoundInst;
     if (hs) {
+      hs.setMuted(!!App.state.muted);
       hs.setVolume(App.state.muted ? 0 : App.state.volume);
       hs.setHitVolume(App.state.hitsoundVolume);
       if (on) hs.unlock(App.state.muted ? 0 : App.state.volume);
@@ -344,10 +338,7 @@
     }
     App.state.player.load({
       keys: App.state.data.beatmap.keys,
-      // 播放器只认 note.j：切到 V2 时把 j2 换到 j 上，播放器本身不必知道有两套口径
-      notes: App.state.judgeMode === "v2"
-        ? App.state.data.notes.map((n) => Object.assign({}, n, { j: n.j2 }))
-        : App.state.data.notes,
+      notes: App.state.data.notes,
       firstObject: App.state.data.beatmap.firstObject,
       lastObject: App.state.data.beatmap.lastObject,
     });
@@ -384,7 +375,16 @@
   }
 
   function resizePlayer() {
-    ensurePlayer();
+    // 跟打期间调整窗口尺寸只缩放现有画布，绝不能调 ensurePlayer() 重载回放音符把跟打冲掉
+    if (App.isPlayalongActive && App.isPlayalongActive()) {
+      if (App.state.player) {
+        App.state.player.resize();
+        App.state.player.render();
+      }
+      return;
+    }
+    if (App.state.tab !== "replay" && !App.state.player) return;
+    if (!App.state.player) ensurePlayer();
     if (App.state.player) {
       App.state.player.setTime(currentTimeMs());
       App.state.player.resize();
@@ -492,17 +492,22 @@
       if (hs) hs.unlock(App.state.muted ? 0 : App.state.volume);
     }
     if (App.state.audio) {
-      App.state.audio.play().then(() => {
+      const audio = App.state.audio;
+      audio.play().then(() => {
+        if (App.state.audio !== audio) return;
         const wasBroken = App.state.audioBroken;
         App.state.audioBroken = false;
         if (wasBroken) {
           // 音频播放失败时画面走的是虚拟时钟，位置已经和音频本体脱开了。
           // 直接开响会从这个错位继续播，所以先把音频拉回当前画面位置。
           try {
-            App.state.audio.currentTime = Math.max(0, (App.state.virtualTime - App.state.audioOffset) / 1000);
+            audio.currentTime = Math.max(0, (App.state.virtualTime - App.state.audioOffset) / 1000);
           } catch (e) { /* ignore */ }
         }
-      }).catch(() => {
+      }).catch((err) => {
+        // 换歌或立刻按暂停触发的 AbortError 不是音频损坏，别污染 audioBroken
+        if (App.state.audio !== audio || !App.state.playing) return;
+        if (err && err.name === "AbortError") return;
         // 浏览器拦截 / 音频损坏：退化成虚拟时钟（此时画面照常走，只是没声音）
         App.state.audioBroken = true;
         startVirtualClock();
@@ -719,12 +724,12 @@
     // 每帧都写 textContent 会触发排版，所以只在数值变化时写。
     const accEl = $("accNowTl");
     if (accEl && App.state.data) {
-      const v = window.UI.accAt(App.state.data.timeline, t);
+      const v = state.prog1 ? progressAt(state.prog1, t).acc : window.UI.accAt(state.data.timeline, t);
       // 两位小数：99.74% 和 99.7% 是两种手感，位宽也够
       const shown = (v === null) ? "—" : v.toFixed(2) + "%";
       if (App.state._accShown !== shown) {
         App.state._accShown = shown;
-        accEl.textContent = "此刻 " + (App.state.judgeMode === "v2" ? "v2 " : "v1 ") + shown;
+        accEl.textContent = "此刻 " + App.state.judgeMode + " " + shown;
       }
     }
     const pct = Math.max(0, Math.min(100, (t / dur) * 100));
@@ -791,8 +796,11 @@
       App.state.audio.volume = App.state.volume;
       App.state.audio.muted = App.state.muted;
     }
-    // 打击音跟着同一个音量走：只调谱面原声、打击音不跟着变的话，静音时它还在响
-    if (hitsoundInst) hitsoundInst.setVolume(App.state.muted ? 0 : App.state.volume);
+    // 打击音跟着同一个音量和静音开关走：静音时立刻掐掉尾音，取消静音时恢复（清除跟打遗留的 muted）
+    if (hitsoundInst) {
+      hitsoundInst.setMuted(!!App.state.muted);
+      hitsoundInst.setVolume(App.state.muted ? 0 : App.state.volume);
+    }
   }
 
   // 失误按时间预排序一次，播放时二分找最近的那条。
@@ -848,7 +856,7 @@
     const a = progressAt(App.state.prog1, t);
     const b = progressAt(App.state.prog2, t);
     const dScore = Math.round(a.score - b.score);
-    const dAcc = a.acc - b.acc;
+    const dAcc = a.done && b.done ? a.acc - b.acc : null;
     const tone = (v) => (v > 0 ? "up" : v < 0 ? "down" : "flat");
     const fmtDiff = (v) => (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v).toLocaleString("en-US");
     const NAMES = ["MAX", "300", "200", "100", "50", "MISS"];
@@ -856,15 +864,17 @@
     for (let i = 0; i < 6; i += 1) {
       const d = Math.round(a.counts[i] - b.counts[i]);
       if (d === 0) continue;
-      bits.push('<i class="' + tone(d) + '">' + NAMES[i] + " " + fmtDiff(d) + "</i>");
+      // MAX/300 越多越好，200/100/50/MISS 越少越好
+      const cls = tone(i <= 1 ? d : -d);
+      bits.push('<i class="' + cls + '">' + NAMES[i] + " " + fmtDiff(d) + "</i>");
     }
     box.innerHTML =
       '<div class="now-compare">' +
       '<div class="nc"><span>判定数差值（回放1 − 回放2）</span>' +
       '<b class="nc-judge">' + (bits.length ? bits.join("") : '<i class="flat">判定分布一致</i>') + "</b></div>" +
-      '<div class="nc"><span>分差</span><b class="' + tone(dScore) + '">' + fmtDiff(dScore) + "</b></div>" +
+      '<div class="nc"><span>' + (state.sharedScore ? "换算分差 · stable V2" : "重算分差") + '</span><b class="' + tone(dScore) + '">' + fmtDiff(dScore) + "</b></div>" +
       '<div class="nc"><span>acc</span><b class="' + tone(dAcc) + '">' +
-      (dAcc === 0 ? "0.00" : (dAcc > 0 ? "+" : "−") + Math.abs(dAcc).toFixed(2)) + "%</b></div>" +
+      (dAcc === null ? "—" : (dAcc > 0 ? "+" : dAcc < 0 ? "−" : "") + Math.abs(dAcc).toFixed(2) + " 个百分点") + "</b></div>" +
       "</div>";
     hint.textContent = "";
     hint.hidden = true;
@@ -953,7 +963,7 @@
 
   // 供其它模块调用；同名冲突在这里会直接覆盖，加载顺序见 index.html
   Object.assign(App, {
-    jCodeOf, buildProgress, progressAt, closeCompare, startCompare, findErrorAt, setPlaybackRate,
+    compareProgress, buildProgress, progressAt, closeCompare, startCompare, findErrorAt, setPlaybackRate,
     bindReplayHover, bindReplayWheel, revealErrorRow, selectError, clearSelection,
     repaintPlayer, ensureHitsound, syncHitsound, ensurePlayer, applyNoteSkin, resizePlayer,
     songEndMs, songStartMs, durationMs, audioUsable, currentTimeMs, seekTo, togglePlay, play,
