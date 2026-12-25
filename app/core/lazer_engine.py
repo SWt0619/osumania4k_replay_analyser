@@ -25,6 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from .match import GhostPress, JudgedNote, MatchResult
+from .scoring import Event
 
 GRADES = ("perfect", "great", "good", "ok", "meh")
 _BETTER_THAN_MEH = ("perfect", "great", "good", "ok")
@@ -54,7 +55,7 @@ class _Unit:
     # 还会被算进整局偏移和 UR。
     press_t: int | None = None
     rel_t: int | None = None
-    released_early: bool = False
+    break_at: int | None = None
     marked: bool = False       # 父物件记过号（IgnoreMiss）
 
     def all_judged(self) -> bool:
@@ -75,6 +76,8 @@ class _Lazer:
         self.column_map = list(column_map) if column_map else None
         self.frames = sorted(frames, key=lambda f: f[0])
         self.out = _Out()
+        self.events: list[Event] = []
+        self.now = -10**9
 
         units = []
         for i, o in enumerate(beatmap.objects):
@@ -124,12 +127,16 @@ class _Lazer:
         u.head_res = res
         self._head[u.index] = res
         self.out.order.append(res)
+        self.events.append(Event(u.index, "head" if u.is_hold else "tap", u.start, self.now,
+                                 res, u.press_t - u.start if u.press_t is not None else None))
 
     def _judge_tail(self, u: _Unit, res: str) -> None:
         u.tail_judged = True
         u.tail_res = res
         self._tail[u.index] = res
         self.out.order.append(res)
+        self.events.append(Event(u.index, "tail", u.end, self.now,
+                                 res, u.rel_t - u.end if u.rel_t is not None else None))
 
     def _cap_tail(self, u: _Unit, res: str) -> str:
         """好于 Meh 且（头没打中 或 body 断）⇒ 压到 Meh；Miss 不封顶。"""
@@ -175,8 +182,12 @@ class _Lazer:
 
     # ---- 输入 -------------------------------------------------------------
     def _offer_press(self, col: int, t: int) -> None:
-        for idx in self.columns[col]:
-            u = self.units[idx]
+        continued = False
+        column = self.columns[col]
+        for pos in range(self._col_cursor[col], len(column)):
+            u = self.units[column[pos]]
+            if t < u.start - self.w["miss"]:
+                break
             if u.all_judged() if u.is_hold else u.head_judged:
                 continue
             if u.next_idx >= 0 and t >= self.units[u.next_idx].start:
@@ -185,13 +196,12 @@ class _Lazer:
                 if t > u.end and (t - u.end) > self.w["meh"]:
                     continue                  # 过了尾巴还在 Meh 窗外
                 if (t - u.start) >= -self.w.get("miss", 0.0):
-                    u.holding = True          # 头判过不过都置：松手后按回来能续
-                    # 头判可能是 miss（超出窗口但那一下确实按了），位置仍然按真实按下记
-                    if u.press_t is None:
-                        u.press_t = t
+                    u.holding = True
+                    continued = True
                 if not u.head_judged:
                     res = self._grade(t - u.start)
                     if res is not None:
+                        u.press_t = t
                         self._judge_head(u, res)
                         if _is_hit(res):
                             self._handle_hit(col, u.start)
@@ -205,16 +215,18 @@ class _Lazer:
             if _is_hit(res):
                 self._handle_hit(col, u.start)
             return
-        self.out.ghosts.append(GhostPress(time=float(t), column=col))
+        if not continued:
+            self.out.ghosts.append(GhostPress(time=float(t), column=col))
 
     def _offer_release(self, col: int, t: int) -> None:
-        for idx in self.columns[col]:
-            u = self.units[idx]
+        column = self.columns[col]
+        for pos in range(self._col_cursor[col], len(column)):
+            u = self.units[column[pos]]
+            if t < u.start - self.w["miss"]:
+                break
             if not u.is_hold or u.all_judged() or not u.holding:
                 continue
             u.rel_t = t                       # 真实松手帧：尾判成 miss 也要留位置
-            if t < u.end:
-                u.released_early = True
             if not u.tail_judged:
                 res = self._grade((t - u.end) / 1.5)
                 if res is not None:
@@ -225,6 +237,10 @@ class _Lazer:
             if not u.body_judged:
                 u.body_judged = True
                 u.body_hit = u.tail_judged and _is_hit(u.tail_res)
+                # Body.ComboBreak 在中途松手时立刻发生。后来的尾判仍能独立加分和续连。
+                if not u.tail_judged:
+                    u.break_at = t
+                    self.events.append(Event(u.index, "break", t, t))
             u.holding = False
 
     def _update_pass(self, t: int) -> None:
@@ -254,7 +270,7 @@ class _Lazer:
     def run(self) -> MatchResult:
         prev = 0
         for time_ms, mask in self.frames:
-            t = int(time_ms)
+            t = self.now = int(time_ms)
             bits = int(mask)
             down = bits & ~prev
             up = ~bits & prev
@@ -268,15 +284,16 @@ class _Lazer:
                     self._offer_release(c, t)
             self._update_pass(t)
             prev = bits
-        # 回放结束还挂着的物件：补漏
+        # 补判只推进时钟，不合成按键。尾部缺帧时也按实际截止时间排序。
+        deadlines = set()
         for u in self.units:
             if not u.head_judged:
-                self._judge_head(u, "miss")
+                deadlines.add(int(u.start + self.w["meh"]) + 1)
             if u.is_hold and not u.tail_judged:
-                self._judge_tail(u, "miss")
-                if not u.body_judged:
-                    u.body_judged = True
-                    u.body_hit = False
+                deadlines.add(int(u.end + 1.5 * self.w["meh"]) + 1)
+        for t in sorted(deadlines):
+            self.now = max(self.now, t)
+            self._update_pass(self.now)
 
         notes: list[JudgedNote] = []
         for u in self.units:
@@ -291,7 +308,7 @@ class _Lazer:
                 index=u.index, obj_index=u.index, column=obj.column,
                 note_time=obj.time, is_hold=u.is_hold,
                 end_time=obj.end_time if u.is_hold else None,
-                judgement=head,
+                judgement=_worse_head_tail(head, tail),
                 delta=float(press_t - u.start) if press_t is not None else None,
                 press_time=float(press_t) if press_t is not None else None,
                 release_delta=float(rel_t - u.end) if rel_t is not None else None,
@@ -302,15 +319,17 @@ class _Lazer:
                 judgement_classic=None,
                 # body 断连：尾判之前松过手（body_hit 跟着那一刻的尾判结果走），
                 # 之后就算按回来、尾判是 Perfect，连击照断。
-                body_break=bool(u.is_hold and u.body_judged and not u.body_hit),
+                body_break=u.break_at is not None, break_at=u.break_at,
             )
-            item.dropped = head == "miss"
+            item.dropped = item.judgement == "miss" or item.body_break
             notes.append(item)
         notes.sort(key=lambda n: (n.note_time, n.column))
         for i, n in enumerate(notes):
             n.index = i
         return MatchResult(notes=notes, ghosts=self.out.ghosts, beatmap=self.beatmap,
-                           od=self.od, windows=self.w, judge_order=self.out.order)
+                           od=self.od, windows=self.w, judge_order=self.out.order,
+                           streams={"v2": self.events}, mode_notes={"v2": notes},
+                           mode_ghosts={"v2": self.out.ghosts}, mode_windows={"v2": self.w})
 
 
 def _worse_head_tail(head: str, tail: str | None) -> str:
