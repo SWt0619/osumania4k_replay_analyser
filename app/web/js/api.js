@@ -188,7 +188,7 @@
       });
     },
 
-    // opts 可选：beatmapPath（曲库里的 .osu）或 beatmap（本机选的 .osu 的 base64）。
+    // opts 可选：beatmapPath（曲库里的 .osu）或 beatmap（本机选的 .osu 的 base64）、onXhr（供取消）。
     // _replays 那条通道以前没法补谱面，曲库里没有这张图时怎么点都失败。
     analyzeLocal(name, opts) {
       const extra = opts || {};
@@ -200,6 +200,7 @@
         xhr.open("POST", "/api/analyze-local", true);
         xhr.setRequestHeader("Content-Type", "application/json");
         xhr.timeout = 90000;
+        if (extra.onXhr) extra.onXhr(xhr);
         xhr.onload = () => {
           let data = null;
           try {
@@ -219,6 +220,11 @@
         };
         xhr.onerror = () => reject(new Error("请求发不出去"));
         xhr.ontimeout = () => reject(new Error("分析超时"));
+        xhr.onabort = () => {
+          const err = new Error("已取消");
+          err.name = "AbortError";
+          reject(err);
+        };
         xhr.send(JSON.stringify(body));
       });
     },
@@ -292,11 +298,11 @@
     // fresh = 这一局是本次刚入库的：服务端据此把"导入前"还原成"库里没有这一局"，
     // 否则会拿入库时的 MSD 兜底值当基线，新成绩容易一律显示掉段。
     // ln 是面图标签后半段的面条段位（"LN 6 mid"），LN 专区要用；没有就传空
-    setHistoryDan(key, dan, fresh, ln) {
+    setHistoryDan(key, dan, fresh, ln, session, label) {
       return jsonFetch("/api/history/dan", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ key: key, dan: dan, fresh: !!fresh, ln: ln || "" }),
+        body: JSON.stringify({ key, dan, fresh: !!fresh, ln: ln || "", session, label }),
       });
     },
 
@@ -325,14 +331,18 @@
     analyzeUploadChunked(base64, onProgress, onStage, shouldStop) {
       const CHUNK = 24 * 1024; // 24KB 原始字节/片
       return new Promise((resolve, reject) => {
-        let bin;
+        let bytes;
         try {
-          bin = atob(base64);
+          const bin = atob(base64);
+          // 必须转成 Uint8Array 发送原始字节：xhr.send(string) 会按 UTF-8 编码，
+          // 把所有 >= 0x80 的二进制字节扩成两字节，导致 .osr 文件必然损坏。
+          bytes = new Uint8Array(bin.length);
+          for (let k = 0; k < bin.length; k++) bytes[k] = bin.charCodeAt(k);
         } catch (e) {
           reject(new Error("回放数据解码失败"));
           return;
         }
-        const total = bin.length;
+        const total = bytes.length;
         const chunkCount = Math.max(1, Math.ceil(total / CHUNK));
         const sid = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
@@ -351,6 +361,11 @@
         const sendWithRetry = async (i, slice) => {
           let lastErr = null;
           for (let attempt = 0; attempt < 3; attempt++) {
+            if (shouldStop && shouldStop()) {
+              const err = new Error("已取消");
+              err.name = "AbortError";
+              throw err;
+            }
             try {
               await sendOnce(i, slice);
               return;
@@ -374,7 +389,7 @@
               const stop = aborted();
               if (stop) throw stop;
               if (onStage) onStage("分片上传 " + (i + 1) + " / " + chunkCount);
-              const slice = bin.slice(i * CHUNK, (i + 1) * CHUNK);
+              const slice = bytes.subarray(i * CHUNK, (i + 1) * CHUNK);
               await sendWithRetry(i, slice);
               if (onProgress) onProgress(Math.min(total, (i + 1) * CHUNK), total);
             }
@@ -464,7 +479,7 @@
     // 序号要看目录里已有的图，前端拿不到这个信息。
     saveCard(blob, params) {
       const opts = typeof params === "string" ? { name: params } : (params || {});
-      const qs = ["kind", "title", "id", "judge", "name"]
+      const qs = ["kind", "title", "id", "judge", "scope", "name"]
         .filter((k) => opts[k] !== undefined && opts[k] !== null && opts[k] !== "")
         .map((k) => k + "=" + encodeURIComponent(String(opts[k])))
         .join("&");
