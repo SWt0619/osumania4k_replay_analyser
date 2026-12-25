@@ -87,8 +87,9 @@
     var rate = Number(rateArg) || Number(((advice && advice.rates) || [])[0]) || 0.9;
     if (btn) btn.disabled = true;
     if (stack) stack.start(TASK, "生成练习谱面");
+    var ac = null;
     try {
-      // 1. 服务端：对齐八拍、裁谱面、把 0.9× 烘进时间轴
+      // 1. 服务端：对齐八拍、裁谱面、把倍率烘进时间轴
       var cut = await postJSON("/api/practice/cut", {
         session: data.session,
         t0: full ? 0 : range[0],
@@ -110,14 +111,14 @@
       var raw = await res.arrayBuffer();
       var AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) throw new Error("这个浏览器不支持 Web Audio，无法变速");
-      var ac = new AC();
+      ac = new AC();
       var audio;
       try {
         audio = await ac.decodeAudioData(raw);
       } catch (e) {
-        throw new Error("浏览器解不开这张谱面的音频（可能是少见的编码），只能自己开 0.9×");
+        throw new Error("浏览器解不开这张谱面的音频（可能是少见的编码），请手动调速练习");
       }
-      if (stack) stack.update(TASK, { percent: 0.4, detail: "渲染 0.9× 音频…" });
+      if (stack) stack.update(TASK, { percent: 0.4, detail: "渲染 " + Number(cut.rate).toFixed(2) + "× 音频…" });
 
       // 3. 裁切 + 变速。start 的第三个参数是「源缓冲里取多长」，
       //    输出长度是它除以倍率，正好和谱面的时间轴对得上。
@@ -164,50 +165,39 @@
       if (window.UI && window.UI.toast) window.UI.toast("已生成 " + cut.fileName);
     } catch (e) {
       var text = (e && e.message) || String(e);
-      if (stack) stack.end(TASK, { error: text });
+      if (stack) stack.end(TASK, { error: true, message: text });
       if (window.UI && window.UI.toast) window.UI.toast(text, true);
     } finally {
+      if (ac && typeof ac.close === "function") {
+        try { ac.close(); } catch (e) { /* ignore */ }
+      }
       if (btn) btn.disabled = false;
       if (btn) btn.blur();
     }
   }
 
-  // 按页面上那个段位重算建议：首屏的建议是用 MSD 兜底算的倍率，估算器跑完
-  // 才知道真实段位（11 段以上该给 0.95）。只影响建议里的倍率与文案，
-  // 所以只重画建议列表，不动 hero 那张卡。
+  // 请求与视图一一对应，切换模式、快速连续导入和网络乱序都不能覆盖新结果。
+  let adviceSequence = 0;
   async function syncAdvice(data, label) {
     if (!data || !data.session || !label) return;
-    var res;
+    const state = window.App && window.App.state;
+    if (state && state.data !== data) return;
+    const ticket = ++adviceSequence;
+    const mode = data.judgeMode || "v1";
+    const session = data.session;
+    let res;
     try {
-      res = await postJSON("/api/report/advice", { session: data.session, label: label });
+      res = await postJSON("/api/report/advice", { session, label, mode });
     } catch (e) {
-      return;                      // 重算失败就保留首屏那份，不打扰用户
+      return;
     }
-    if (!res || !res.ok || !res.advice || !res.advice.length) return;
-    var old = (data.evaluation && data.evaluation.advice) || [];
-    var wasSimple = !!(data.evaluation && data.evaluation.simple);
-    var nowSimple = !!res.simple;
-    var changed = wasSimple !== nowSimple || old.length !== res.advice.length || old.some(function (a, i) {
-      var before = (a.rates || (a.rate ? [a.rate] : [])).join("|");
-      var after = ((res.advice[i] || {}).rates || []).join("|");
-      return before !== after;
-    });
-    data.evaluation = data.evaluation || {};
-    data.evaluation.advice = res.advice;
-    data.evaluation.simple = nowSimple;
-    if (typeof res.playalong === "boolean") data.evaluation.playalong = res.playalong;
+    if (!res || !res.ok || ticket !== adviceSequence || res.mode !== mode || res.session !== session) return;
+    if (state && (state.data !== data || state.judgeMode !== mode)) return;
+    if (!res.evaluation || !Array.isArray(res.evaluation.advice)) return;
+    data.evaluation = res.evaluation;
     data.practiceRates = res.rates;
-    // 段位跨过 3.6 时整份评价会换写法（简易 / 完整），标题、段落、亮点短板要一起换；
-    // 只换建议会留下「新手标题配高手短板」这种半新半旧的组合。
-    if (res.headline) data.evaluation.headline = res.headline;
-    if (Array.isArray(res.paragraphs)) data.evaluation.paragraphs = res.paragraphs;
-    if (Array.isArray(res.strengths)) data.evaluation.strengths = res.strengths;
-    if (Array.isArray(res.weaknesses)) data.evaluation.weaknesses = res.weaknesses;
-    if (window.UI && window.UI.applySimpleMode) window.UI.applySimpleMode(nowSimple);
-    if (window.UI && window.UI.renderHeroText) window.UI.renderHeroText(data);
-    if (changed && window.UI && window.UI.renderAdviceList) {
-      window.UI.renderAdviceList(data);
-    }
+    if (data.modes && data.modes[mode]) data.modes[mode].evaluation = res.evaluation;
+    if (window.UI && window.UI.renderHero) window.UI.renderHero(data);
   }
 
   // 与服务端 practice.rate_label 同一套规则：加速版 Rate、降速版 Slice
