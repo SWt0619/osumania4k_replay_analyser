@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>osumania_replay_analyser · mania 回放分析</title>
+<title>osumania4k_replay_analyser · osu!mania 4K 回放分析</title>
 <script>
   // 在 CSS 生效前恢复主题，否则浅色用户会先看到一帧暗色再被 JS 改回来。
   try {
@@ -20,38 +20,31 @@
 <!-- 性能面板：设置里勾上才出现，平时不占资源也不挡视线 -->
 <div class="perf-panel" id="perfPanel" hidden></div>
 
-<!-- 背景光斑 -->
-<div class="bg-blobs" aria-hidden="true">
-  <span class="blob blob-a"></span>
-  <span class="blob blob-b"></span>
-  <span class="blob blob-c"></span>
-</div>
-
-<!-- 构成主义底纹：同心圆、直角三角、十字网格、标尺刻度、两枚小方块。
-     全部压在卡片下面，颜色取 currentColor，所以切主题时跟着文字色一起走。 -->
-<div class="geo-field" aria-hidden="true">
-  <svg class="geo geo-ring" viewBox="0 0 560 560" fill="none">
-    <circle cx="280" cy="280" r="268" stroke="currentColor" stroke-width="1.1"/>
-    <circle cx="280" cy="280" r="206" stroke="currentColor" stroke-width="1.1" stroke-dasharray="3 9"/>
-    <circle cx="280" cy="280" r="128" stroke="currentColor" stroke-width="1.1"/>
+<!-- osu!lazer 几何三角底纹：替代旧版弥散光斑与十字标尺，色值全部跟随主题变量 -->
+<div class="osu-bg-triangles" aria-hidden="true">
+  <svg viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
+    <polygon class="osu-tri-fill-a" points="1180,880 1330,620 1480,880"/>
+    <polygon class="osu-tri-fill-b" points="1030,900 1135,720 1240,900"/>
+    <polygon class="osu-tri-stroke" points="1135,845 1235,672 1335,845"/>
+    <polygon class="osu-tri-fill-a" points="-40,210 75,10 190,210"/>
+    <polygon class="osu-tri-stroke" points="58,242 128,120 198,242"/>
+    <polygon class="osu-tri-fill-b" points="1220,175 1295,45 1370,175"/>
+    <polygon class="osu-tri-stroke" points="640,860 698,760 756,860"/>
+    <circle class="osu-ring-subtle" cx="1310" cy="790" r="240"/>
+    <circle class="osu-ring-subtle" cx="1310" cy="790" r="172" stroke-dasharray="5 10"/>
   </svg>
-  <svg class="geo geo-grid" viewBox="0 0 200 160" fill="none" stroke="currentColor" stroke-width="1.1">
-    <path d="M3 8h10M8 3v10M3 56h10M8 51v10M3 104h10M8 99v10M3 152h10M8 147v10M51 8h10M56 3v10M51 56h10M56 51v10M51 104h10M56 99v10M51 152h10M56 147v10M99 8h10M104 3v10M99 56h10M104 51v10M99 104h10M104 99v10M99 152h10M104 147v10M147 8h10M152 3v10M147 56h10M152 51v10M147 104h10M152 99v10M147 152h10M152 147v10"/>
-  </svg>
-  <svg class="geo geo-ruler" viewBox="0 0 20 320" fill="none" stroke="currentColor" stroke-width="1.1">
-    <path d="M19 0v320M6 24h13M9 104h10M6 184h13M9 264h10M6 316h13"/>
-  </svg>
-  <span class="geo-chip geo-chip-a"></span>
-  <span class="geo-chip geo-chip-b"></span>
 </div>
 
 <!-- ============ 顶栏 ============ -->
 <header class="topbar glass">
-  <div class="brand">
+  <div class="brand" title="osumania4k_replay_analyser">
     <img class="brand-mark" src="/static/img/logo.svg" alt="">
     <div class="brand-text">
-      <strong>osumania_replay_analyser</strong>
-      <span class="brand-sub">mania 回放分析</span>
+      <div class="brand-title-row">
+        <strong>osu!mania</strong>
+        <span class="brand-pill">4K</span>
+      </div>
+      <span class="brand-sub">回放分析</span>
     </div>
   </div>
 
@@ -142,17 +135,36 @@
     <!-- 空状态 -->
     <div class="empty glass" id="emptyState">
       <div class="empty-art" aria-hidden="true">
-        <svg viewBox="0 0 120 90">
+        <svg viewBox="0 0 220 150" fill="none">
           <defs>
-            <linearGradient id="emptyGrad" x1="0" y1="0" x2="1" y2="1">
-              <stop offset="0%" stop-color="var(--accent)"/><stop offset="100%" stop-color="var(--accent-2)"/>
+            <linearGradient id="osuPinkGrad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="var(--accent-hi)"/><stop offset="100%" stop-color="var(--accent)"/>
+            </linearGradient>
+            <linearGradient id="osuCyanGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="var(--accent-2)"/><stop offset="100%" stop-color="var(--accent)"/>
             </linearGradient>
           </defs>
-          <rect x="14" y="14" width="92" height="62" rx="10" fill="none" stroke="url(#emptyGrad)" stroke-width="1.5" stroke-dasharray="6 6"/>
-          <rect x="30" y="40" width="7" height="22" rx="3.5" fill="url(#emptyGrad)" opacity=".85"/>
-          <rect x="46" y="30" width="7" height="32" rx="3.5" fill="url(#emptyGrad)" opacity=".65"/>
-          <rect x="62" y="46" width="7" height="16" rx="3.5" fill="url(#emptyGrad)" opacity=".5"/>
-          <rect x="78" y="34" width="7" height="28" rx="3.5" fill="url(#emptyGrad)" opacity=".35"/>
+          <!-- 背后 osu! 节拍外环 -->
+          <circle cx="110" cy="75" r="64" stroke="var(--accent)" stroke-opacity=".22" stroke-width="2"/>
+          <circle cx="110" cy="75" r="52" stroke="var(--accent-2)" stroke-opacity=".18" stroke-width="1.2" stroke-dasharray="4 6"/>
+          <!-- 4K mania 轨道舞台 -->
+          <rect x="44" y="14" width="132" height="122" rx="12" fill="var(--bg-0)" fill-opacity=".86" stroke="var(--accent)" stroke-opacity=".55" stroke-width="1.6"/>
+          <line x1="77" y1="16" x2="77" y2="134" stroke="var(--stroke)" stroke-width="1"/>
+          <line x1="110" y1="16" x2="110" y2="134" stroke="var(--stroke)" stroke-width="1"/>
+          <line x1="143" y1="16" x2="143" y2="134" stroke="var(--stroke)" stroke-width="1"/>
+          <!-- 下落音符与长条（外列青白、内列 osu! 粉） -->
+          <rect x="50" y="76" width="21" height="9" rx="4" fill="var(--accent-2)"/>
+          <rect x="83" y="34" width="21" height="44" rx="5" fill="url(#osuPinkGrad)" fill-opacity=".38" stroke="var(--accent)" stroke-width="1.2"/>
+          <rect x="83" y="69" width="21" height="9" rx="4" fill="url(#osuPinkGrad)"/>
+          <rect x="116" y="48" width="21" height="9" rx="4" fill="url(#osuPinkGrad)"/>
+          <rect x="116" y="92" width="21" height="9" rx="4" fill="url(#osuPinkGrad)"/>
+          <rect x="149" y="62" width="21" height="9" rx="4" fill="var(--accent-2)"/>
+          <!-- 判定线与 4K 键位受体 -->
+          <line x1="46" y1="114" x2="174" y2="114" stroke="var(--gold)" stroke-width="2.2"/>
+          <rect x="50" y="119" width="21" height="10" rx="3" fill="var(--accent-2)" fill-opacity=".28"/>
+          <rect x="83" y="119" width="21" height="10" rx="3" fill="var(--accent)" fill-opacity=".35"/>
+          <rect x="116" y="119" width="21" height="10" rx="3" fill="var(--accent)" fill-opacity=".35"/>
+          <rect x="149" y="119" width="21" height="10" rx="3" fill="var(--accent-2)" fill-opacity=".28"/>
         </svg>
       </div>
       <h2>把回放拖进来</h2>
@@ -193,7 +205,7 @@
               <svg viewBox="0 0 120 120">
                 <defs>
                   <linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1">
-                    <stop offset="0%" stop-color="#7c5cff"/><stop offset="100%" stop-color="#22d3ee"/>
+                    <stop offset="0%" stop-color="#ff66aa"/><stop offset="100%" stop-color="#ffcc22"/>
                   </linearGradient>
                 </defs>
                 <circle cx="60" cy="60" r="50" class="ring-bg"/>
@@ -862,8 +874,8 @@
 
           <h3>主题</h3>
           <div class="seg" id="themeToggle">
-            <button class="seg-btn is-active" data-theme="dark">暗色</button>
-            <button class="seg-btn" data-theme="sakura">白色毛玻璃 · 浅粉</button>
+            <button class="seg-btn is-active" data-theme="dark">osu! Lazer 深色</button>
+            <button class="seg-btn" data-theme="sakura">osu! 粉白浅色</button>
           </div>
 
           <hr class="settings-sep">
@@ -1061,7 +1073,7 @@
   <div class="modal-card glass help-card">
     <div class="tut-head">
       <h3>怎么用</h3>
-      <span class="tut-counter" id="tutCounter">第 1 / 7 页</span>
+      <span class="tut-counter" id="tutCounter">第 1 / 8 页</span>
     </div>
 
     <div class="tut-body">
@@ -1170,7 +1182,7 @@
             <li><b>自动刷新</b>：改任何一项都会立刻重新抽一批，不用再点按钮；「再找一次」是同一条件下换一批没出现过的图。±1 段里凑不够 8 张时会自动放宽，并在下方注明放宽到了多少。</li>
             <li><b>点封面下载</b>：左上角是段位、右上角是星数，底部一行是时长、段位名称、键型占比（面条模式显示长条占比），封面本身就是下载链接（sayobot 镜像）。</li>
           </ul>
-          <p class="fineprint">图库是随程序发布的 4.8 万张 2018 年后 4K 图，筛选完全离线；封面走 osu! 官方 CDN，断网时只显示底色，不影响下载。</p>
+          <p class="fineprint">图库是随程序发布的 7.4 万张 2018 年后 4K 难度，筛选完全离线；封面走 osu! 官方 CDN，断网时只显示底色，不影响下载。</p>
         </section>
 
         <!-- 7 -->
@@ -1187,7 +1199,7 @@
             <li><b>明细</b>：点综合卡片展开 5×10 共 50 格，每格有歌名、难度名、准确率和折算段位；点练法卡片展开该类实际计入的 10 局。</li>
             <li>鼠标停在格子上会说明它为什么没进分键型评估（例如「键型分散，最高 Jack 32%」）。</li>
           </ul>
-          <p class="fineprint">折合规则：V1 准确率 96% 为过段线，91% 以下不计入；LN 与 Hybrid 谱面不参与；键型分散的图只进综合、不进分键型。这套评估是程序自己拟合的，仅供参考。</p>
+          <p class="fineprint">常规榜按 V1 的 96% 过段线折算，LN 和 Hybrid 专区按 V2 的 97% 折算。两榜均要求 91% 及以上。缺少 V2 数据的旧局可重新导入补齐。</p>
         </section>
 
         <!-- 8 -->
@@ -1204,7 +1216,7 @@
           </ul>
           <h4>常见问题</h4>
           <ul class="help-list">
-            <li><b>准确率和游戏里差一点点？</b>判定口径（V1/V2）和客户端版本的尾判细节会造成 0.0x% 的差别，靠近就是对的。</li>
+            <li><b>准确率和游戏里差一点点？</b>详情页会显示原始分数、重算分和六档判定核对结果。请先确认当前口径、谱面和回放版本。</li>
             <li><b>提示曲库里没有这张谱面？</b>先确认设置里的目录填对；还是找不到，就在弹窗里直接选 <code>.osu</code>。</li>
             <li><b>拖进去没反应 / 浏览器上传被挡？</b>把 <code>.osr</code> 复制到页面给出的 <code>_replays</code> 目录，点文件名——这条路不过浏览器，服务端自己读盘。</li>
             <li><b>点下面的「测试后端连接」没反应？</b>说明本地服务没起来，重开一次启动器。</li>
