@@ -149,6 +149,7 @@
       App.state.player2.render();
     }
     if (App.state.data || App.state.chartOnly) App.drawChartsForTab(App.state.tab);
+    if (App.state.data && window.UI.renderCategories) window.UI.renderCategories(App.state.data);
   }
 
   // 禁用动画：只挂一个属性到 <html>，样式表那边统一关掉进场与过渡。
@@ -205,19 +206,19 @@
   function saveDanToHistory(data, res) {
     if (!res || !res.ok) return;
     // 配错图的那一局根本没写进库，回填只会返回"没有对应记录"，直接在源头跳过
-    if (data && data.historySkipped) return;
+    if (data && (data.historySkipped || data.historyReadOnly || data.truncated)) return;
     // Sunny 只给星级，没有 RC 数值；只有 Azusa / Roxy 才有可比的数。
     // 但面图的标签后半段带着面条段位（"Reform 8 mid || LN 6 mid"），
     // LN 专区要用它折算，所以即使没有 RC 数值也要回填一次。
     const numeric = (res.method === "roxy" || res.method === "azusa") ? Number(res.numeric) : NaN;
-    const rcValue = Number.isFinite(numeric) && numeric > 0 ? numeric : null;
+    const rcValue = Number.isFinite(numeric) && numeric !== 0 ? numeric : null;
     const lnPart = String(res.label || "").split("||")[1];
     const lnText = lnPart ? lnPart.trim() : "";
-    if (rcValue === null && !lnText) return;
+    if (rcValue === null && !lnText && !/^intro /i.test(res.label || "")) return;
     const replay = (data && data.replay) || {};
-    const key = String(replay.replayMd5 || replay.fileHash || "").trim();
+    const key = String(replay.key || replay.replayMd5 || replay.fileHash || "").trim();
     if (!key) return;
-    window.API.setHistoryDan(key, rcValue, !!(data && data.historyNew), lnText)
+    window.API.setHistoryDan(key, rcValue, !!data.historyNew, lnText, data.session, res.label)
       .then((resp) => {
         const change = (resp && resp.change) || null;
         if (!change) return;
@@ -225,8 +226,8 @@
         // 用回放 key 判断有没有换图：切换 V1 / V2 会从 baseData 重新生成视图，
         // 所以变动要挂在 baseData 上，重画的 hero 才不会丢。
         const rp = (App.state.data && App.state.data.replay) || {};
-        const curKey = String(rp.replayMd5 || rp.fileHash || "");
-        if (curKey !== key) return;
+        const curKey = String(rp.key || rp.replayMd5 || rp.fileHash || "");
+        if (curKey !== key || App.state.data.session !== data.session) return;
         if (App.state.baseData) App.state.baseData.danChange = change;
         window.UI.applyDanChange(App.state.data, change);
       })
@@ -234,9 +235,14 @@
   }
 
   async function loadSimilar(data) {
+    if (App.state.data !== data) return;
     const res = await window.UI.applySunnyDan(data);
     if (!res || !res.label || App.state.data !== data) return;
-    saveDanToHistory(data, res);
+    const base = App.state.baseData;
+    if (base && !base.danSynced) {
+      base.danSynced = true;
+      saveDanToHistory(data, res);
+    }
     const items = await window.API.similar(data.session, res.label);
     if (App.state.data !== data) return;   // 期间换了回放，别把上一局的结果画上来
     window.UI.renderSimilar(items);
@@ -259,7 +265,21 @@
   // 不重新请求分析：同一份回放的判定结果与统计在两次切换之间必须完全一致。
   function viewOf(data, mode) {
     if (!data || !data.modes || !data.modes[mode]) return data;
-    return Object.assign({}, data, data.modes[mode], { judgeMode: mode });
+    const view = Object.assign({}, data, data.modes[mode], { judgeMode: mode });
+    // 图上只保留一根长条。不同模式的按键归属和误差不可共用。
+    const times = view.timingsByObject || [];
+    view.notes = (data.notes || []).map((note, i) => {
+      const n = Object.assign({}, note);
+      if (times[i]) [n.d, n.rd, n.bb] = times[i];
+      if (mode !== "v1") {
+        n.j = mode === "classic" ? n.jc : n.j2;
+        n.cat = mode === "classic" ? n.catc : n.cat2;
+        n.e = n.j >= 2 ? 1 : 0;
+        n.sev = n.j === 5 ? 3 : n.j >= 3 ? 2 : n.e;
+      }
+      return n;
+    });
+    return view;
   }
 
   function updateJudgeToggle() {
@@ -273,6 +293,7 @@
 
   function setJudgeMode(mode, silent) {
     if (mode !== "v1" && mode !== "v2" && mode !== "classic") return;
+    if (App.state.baseData && App.state.baseData.modes && !App.state.baseData.modes[mode]) return;
     App.state.judgeMode = mode;
     App.savePrefs();
     updateJudgeToggle();
@@ -299,18 +320,22 @@
     $("timelineMeta").textContent = "共 " + view.beatmap.notes + " 个物件 · " + sm.flaws + " 次有瑕疵";
 
     renderErrorList();
+    renderLnStats(view);
+    App.nowSig = "";
+    App.state.prog1 = App.buildProgress(view);
+    scheduleSimilar(view);
     if (App.state.player) App.ensurePlayer();
     // 对比模式：标杆那一路也要换成同一套口径，否则左右两边的判定色对不上
+    if (state.compare && !state.compare.modes[mode]) {
+      App.closeCompare();
+      window.UI.toast("对比回放不支持所选口径，已退出双回放。");
+    }
     if (App.state.compare && App.state.player2) {
-      App.state.prog1 = App.buildProgress(App.state.data.notes || []);
-      App.state.prog2 = App.buildProgress(App.state.compare.notes || []);
+      const other = viewOf(App.state.compare, mode);
+      App.compareProgress(other);
       App.state.player2.load({
-        keys: App.state.compare.beatmap.keys,
-        notes: App.state.judgeMode === "classic"
-          ? (App.state.compare.notes || []).map((n) => Object.assign({}, n, { j: n.jc }))
-          : App.state.judgeMode === "v2"
-            ? (App.state.compare.notes || []).map((n) => Object.assign({}, n, { j: n.j2 }))
-            : App.state.compare.notes,
+        keys: other.beatmap.keys,
+        notes: other.notes,
         firstObject: App.state.compare.beatmap.firstObject,
         lastObject: App.state.compare.beatmap.lastObject,
       });
@@ -332,7 +357,7 @@
   }
 
   // 4K 检查 + 20 星上限。返回 true 表示这一份不该显示（已经给过提示）。
-  async function rejectUnusableReplay(data) {
+  async function rejectUnusableReplay(data, request) {
     // 最后一道闸：后端已经拒过 4K 以外的谱面，这里再挡一次是为了"页面连着旧版服务"的情况
     // （改完代码但服务没重启）。宁可什么都不显示，也不要让人看到一份没有依据的报告。
     const keys = data && data.beatmap ? Number(data.beatmap.keys) : 0;
@@ -346,6 +371,7 @@
     const rate = Number((data.replay && data.replay.rate) || 1) || 1;
     if (window.Estimator && window.Estimator.sunnyStar) {
       const stars = await window.Estimator.sunnyStar(data.session, rate);
+      if (request !== undefined && request !== analysisRequest) return true;
       if (stars && Number.isFinite(stars.star) && stars.star > 20) {
         window.UI.loading(false);
         // 清掉上一局的结果，否则用户会以为这张新回放已经分析完了
@@ -386,13 +412,10 @@
     const model = (data.judge && data.judge.model) || "";
     judgeBox.title = "长条判定口径：V1 头尾合并，V2 头尾分判（尾窗口 1.5 倍）。"
       + "已识别为 " + srcLabel + "，自动使用 " + App.state.judgeMode.toUpperCase() + "，可随时手动切换。";
-    // lazer 的判定本身就是 320/300/200/100/50 六档，回放头记的 300/100/50 就是
-    // 「perfect+great / good / ok+meh」的合并；这里不再用 stable 机器重算，标一句免得误会
     const v1Btn = document.querySelector('#judgeToggle [data-judge="v1"]');
     if (v1Btn) {
-      v1Btn.title = model === "lazer"
-        ? "这局是 lazer 打的，V1 是把六档并成 300/100/50 的三档视图（与游戏结算一致），只作对照"
-        : "ScoreV1：长条整条算一个判定，头尾误差合并";
+      v1Btn.title = (model === "lazer" ? "换算为 stable V1。 " : "") +
+        "长条头尾合并为一次判定，体中连击点另计。";
     }
     if (App.state._autoJudge !== autoJudge) {
       App.state._autoJudge = autoJudge;
@@ -440,12 +463,19 @@
     $("timelineMeta").textContent = "共 " + view.beatmap.notes + " 个物件 · " + sm.flaws + " 次有瑕疵";
   }
 
+  let analysisRequest = 0;
   async function renderAnalysis(data) {
-    if (await rejectUnusableReplay(data)) return;
+    const request = ++analysisRequest;
+    if (await rejectUnusableReplay(data, request) || request !== analysisRequest) return;
     // 手动指定谱面时最容易选错难度：报告照常出，但这一局不记账，
     // 否则 0% 的假成绩会进成长页和「本图走势」，还会挡住下次正确导入
-    if (data && data.historySkipped) {
+    if (data && data.historySkipped && data.historySkipReason === "truncated") {
+      window.UI.toast("回放不完整，仅预览，本局未归档。", true);
+    } else if (data && data.historySkipped) {
       window.UI.toast("所选谱面与回放对不上，这一局没有计入成长", true);
+    }
+    if (App.isPlayalongActive && App.isPlayalongActive() && App.stopPlayalong) {
+      App.stopPlayalong(false, false);
     }
     App.closeCompare();     // 换了主回放，对比自然失效
     applyJudgeModeFromReplay(data);
@@ -456,6 +486,7 @@
     App.state.data = viewOf(data, App.state.judgeMode);
     updateJudgeToggle();
     App.state.selectedError = null;
+    App.state._accShown = null;
     // 换了回放，「此刻」卡片的内容整个作废，否则相同时间点的旧失误会让它以为没必要重画
     App.nowSig = "";
     const view = App.state.data;
@@ -473,7 +504,8 @@
       .catch(() => { /* 读不到就保持原样，不影响报告 */ });
     window.UI.renderSimilar(null);   // 段位还没算出来，这张卡片先不显示
     scheduleSimilar(view);          // 首屏之后空闲时再算段位 → 推荐
-    renderLnStats(data);
+    renderLnStats(view);
+    App.state.prog1 = App.buildProgress(view);
 
     App.state.errorShown = App.ERROR_PAGE;
     renderErrorList();
@@ -522,7 +554,8 @@
     if (App.setPlaybackRate) App.setPlaybackRate(1);
   }
 
-  function setupAudio(data) {
+  function setupAudio(data, opts) {
+    const resume = opts || {};
     const note = $("audioNote");
     if (App.state.audio) {
       App.state.audio.pause();
@@ -539,14 +572,35 @@
     const audio = document.createElement("audio");
     audio.src = "/api/media/" + data.session + "/audio";
     audio.preload = "auto";
-    audio.addEventListener("loadedmetadata", () => App.updateTransport());
+    let synced = false;
+    const syncPos = () => {
+      if (synced || App.state.audio !== audio) return;
+      synced = true;
+      try { audio.playbackRate = App.state.speed; } catch (e) { /* ignore */ }
+      if (resume.preserve && App.state.virtualTime > 0) {
+        try {
+          audio.currentTime = Math.max(0, (App.state.virtualTime - App.state.audioOffset) / 1000);
+        } catch (e) { /* ignore */ }
+      }
+      if (resume.wasPlaying && App.state.playing && !(App.isPlayalongActive && App.isPlayalongActive())) {
+        audio.play().catch((err) => {
+          if (App.state.audio !== audio || !App.state.playing) return;
+          if (err && err.name === "AbortError") return;
+          App.state.audioBroken = true;
+        });
+      }
+      App.updateTransport();
+    };
+    audio.addEventListener("loadedmetadata", syncPos);
     audio.addEventListener("error", () => {
+      if (App.state.audio !== audio) return;
       App.state.audioBroken = true;
       note.hidden = false;
       note.textContent = "音频加载失败，改用虚拟时钟播放（没有声音）。";
     });
     // 音频一准备好就把速度同步过去：不然中途改了速度再换歌会变回 1×
     audio.addEventListener("canplay", () => {
+      if (App.state.audio !== audio) return;
       try { audio.playbackRate = App.state.speed; } catch (e) { /* ignore */ }
     });
     App.state.audio = audio;
@@ -691,7 +745,7 @@
         : res.source === "local" ? "本地曲库"
         : (res.source || "镜像站");
       window.UI.toast("已补上音频（来源：" + from + "）");
-      if (current) setupAudio(data);
+      if (current) setupAudio(data, { preserve: true, wasPlaying: App.state.playing });
       else fetchAudioForCurrent(data);
       return;
     }
