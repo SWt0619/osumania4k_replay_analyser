@@ -2,7 +2,7 @@
 
    判定窗口不另写一套：照 beatmap.judgement_windows 的 stable 公式算，
    同一个 OD 在游戏里和这里落在同一档。长条按 V1 口径合成一个判定
-   （头判与尾判取较差的一档），所以结算的条数和谱面物件数对得上。
+   （头部误差与头尾合并误差分别限档），所以结算的条数和谱面物件数对得上。
 
    时间用 performance.now 推进，音频只在开始和漂移时对齐：音频 currentTime
    的精度是几毫秒到几十毫秒，逐帧拿它判定会让 16ms 的 MAX 窗口抖掉。 */
@@ -22,7 +22,6 @@
     max: "#ffffff", great: "#ffd54a", good: "#4ade80",
     ok: "#5aa2ff", meh: "#b06bff", miss: "#ff4d4d",
   };
-  const TAIL_FACTOR = 1.5;      // 尾判窗口放大 1.5 倍，和 match.py 一致
   const LEAD_IN_MS = 1200;      // 开始时刻至少比第一颗音符早这么多（另留 220ms 顶边余量）
   const PREPARE_MS = 3000;      // 点下跟打后先停三秒：数完 3-2-1 才走时钟和音频
   // 退场淡出的时长，和 CSS 的 paExit 动画对齐；进场只由 CSS 播，脚本不用等
@@ -51,12 +50,6 @@
     };
   }
 
-  function scaledWindows(w, factor) {
-    const out = {};
-    for (const k of JUDGES) out[k] = w[k] * factor;
-    return out;
-  }
-
   function gradeOf(absMs, w) {
     if (absMs <= w.max) return "max";
     if (absMs <= w.great) return "great";
@@ -66,18 +59,13 @@
     return "miss";
   }
 
-  // 越靠后越差；长条头尾合成时取这个顺序的较大者
-  function worse(a, b) {
-    return JUDGES.indexOf(a) >= JUDGES.indexOf(b) ? a : b;
-  }
-
   // ---------------------------------------------------------------- 建局
   function buildNotes(data) {
     const src = Array.isArray(data.notes) ? data.notes : [];
     const out = src.map((n) => ({
       t: Number(n.t),
       c: Number(n.c) | 0,
-      h: (typeof n.h === "number" && n.h > n.t) ? n.h : null,
+      h: (typeof n.h === "number" && n.h >= n.t) ? n.h : null,
       // 播放器读 j 上色：-1 表示还没判，画成中性灰
       j: -1,
       d: null,
@@ -90,7 +78,10 @@
       cat2: null,
       jc: -1,
       _judged: false,
-      _head: null,
+      _press: null,
+      _release: null,
+      _break: false,
+      _lastTick: null,
       _holding: false,
     }));
     return out.filter((n) => Number.isFinite(n.t) && n.c >= 0 && n.c < 4)
@@ -123,6 +114,9 @@
 
   // ---------------------------------------------------------------- 判定
   function finish(note, grade, at) {
+    if (note._judged) return;
+    if (pa.hold[note.c] === note) pa.hold[note.c] = null;
+    pa.lastJudged[note.c] = Math.max(pa.lastJudged[note.c], note.t);
     note._judged = true;
     note._holding = false;
     // 判定发生在哪一刻（谱面毫秒）：播放器按它放击打闪光，漏接和长条也能对上时间
@@ -142,71 +136,103 @@
     }
   }
 
-  function press(col, t) {
-    if (!pa || pa.preparing || pa.hold[col]) return;   // 倒计时里不算；这根手指还按着长条也不算
+  // 与 mania_engine._v1_hold_grade 一致。一直按住时只在超窗时结算。
+  function holdGrade(n, now) {
     const w = pa.win;
-    const list = pa.byCol[col];
-    let i = pa.cursor[col];
-    let note = null;
-    while (i < list.length) {
-      const n = list[i];
-      if (n._judged) { i += 1; continue; }
-      if (n.t + w.miss < t) { finish(n, "miss", t); i += 1; continue; }
-      note = n;
-      break;
+    const startError = n._press == null || n._press < n.t - w.meh
+      ? Math.abs(n.h - 1 - n.t) : Math.abs(n._press - n.t);
+    const endError = Math.abs((n._holding ? now : n._release ?? 0) - n.h);
+    if (!n._holding && endError > w.meh) return "miss";
+    const combined = startError + endError;
+    let grade = "meh";
+    for (const [name, a, b] of [["max", 1.2, 2.4], ["great", 1.1, 2.2],
+      ["good", 1, 2], ["ok", 1, 2]]) {
+      if (startError <= w[name] * a && combined <= w[name] * b) {
+        grade = name;
+        break;
+      }
     }
-    pa.cursor[col] = i;
-    if (!note) return;
-
-    const delta = t - note.t;
-    if (Math.abs(delta) > w.miss) return;   // 太早：空敲，不消费音符
-    const head = gradeOf(Math.abs(delta), w);
-    // 声音和手指同时到，不等渲染循环按 note.t 补播；空敲不响（游戏里也是音符带声音）。
-    // 按到 miss 窗里也算消费了这一下，但声音该是漏接那一档。
-    playHit(head === "miss" ? "miss" : (note.h ? "hold" : "hit"));
-    note.d = Math.round(delta * 100) / 100;
-    if (note.h) {
-      // 长条先记头判，等松手（或按到结尾）再合成
-      note._head = head;
-      note._holding = true;
-      pa.hold[col] = note;
-    } else {
-      finish(note, head, t);
-    }
+    return n._break && (grade === "max" || grade === "great") ? "good" : grade;
   }
 
-  function release(col, t) {
-    const note = pa && !pa.preparing && pa.hold[col];
-    if (!note) return;
-    pa.hold[col] = null;
-    note._holding = false;
-    const tail = gradeOf(Math.abs(t - note.h), scaledWindows(pa.win, TAIL_FACTOR));
-    finish(note, worse(note._head || "miss", tail), t);
+  function settleHold(n, t) {
+    n._lastTick = null;
+    if (n._press == null && t < n.t + pa.win.meh) return;
+    if (t < n.h - pa.win.meh) {
+      if (!n._holding && (!n._break || n._release === t)) {
+        n._break = true;
+        pa.combo = 0;
+        pa.hudDirty = true;
+      }
+      return;
+    }
+    if (n._holding && t < n.h + pa.win.meh) return;
+    finish(n, holdGrade(n, t), t);
   }
 
-  function advance(t) {
+  // 键盘边沿及动画帧均按同一绝对时间推进，先处理到期，再消费本帧输入。
+  function advance(ms, edgeCol = -1, down = false) {
+    if (!pa || pa.preparing) return;
+    const t = Math.trunc(ms);
+    const w = pa.win;
     for (let col = 0; col < 4; col += 1) {
       const list = pa.byCol[col];
-      let i = pa.cursor[col];
-      while (i < list.length) {
-        const n = list[i];
-        if (n._judged) { i += 1; continue; }
-        if (n._holding) {
-          // 一直按到结尾：尾判按 MAX 收，之后松手不再结算
-          if (t >= n.h) {
-            n._holding = false;
-            if (pa.hold[col] === n) pa.hold[col] = null;
-            finish(n, worse(n._head || "miss", "max"), t);
-            i += 1;
-            continue;
+      if (pa.lastJudged[col] > t) continue;
+      for (let j = pa.cursor[col]; j < list.length; j += 1) {
+        const n = list[j];
+        if (n._judged) continue;
+        if (t < n.t - w.miss) break;
+        if (t >= (n.h ?? n.t) + w.ok) {
+          if (n.h == null) finish(n, "miss", t);
+          else settleHold(n, t);
+          continue;
+        }
+        if (col === edgeCol && down) {
+          if (n._holding) break;
+          const head = gradeOf(Math.abs(t - n.t), w);
+          playHit(head === "miss" ? "miss" : (n.h != null ? "hold" : "hit"));
+          if (n._press == null) n.d = t - n.t;
+          n._press = t;
+          if (n.h == null) {
+            finish(n, head, t);
+          } else {
+            n._holding = true;
+            n._lastTick = t;
+            pa.hold[col] = n;
           }
           break;
         }
-        if (t > n.t + pa.win.miss) { finish(n, "miss", t); i += 1; continue; }
-        break;
+        if (n.h == null) continue;
+        if (n._holding && col !== edgeCol) {
+          if (n._lastTick != null && n.t <= t && t <= n.h && t - n._lastTick >= 100) {
+            n._lastTick += 100;
+            pa.combo++;
+            pa.maxCombo = Math.max(pa.combo, pa.maxCombo);
+            pa.hudDirty = true;
+          }
+          break;
+        }
+        if (n._holding) {
+          pa.hold[col] = null;
+          n._holding = false;
+          n._release = t;
+          n.rd = t - n.h;
+          settleHold(n, t);
+        } else if (!n._dimmed) {
+          n._dimmed = t > n.t + w.meh;
+          settleHold(n, t);
+        }
       }
-      pa.cursor[col] = i;
+      while (pa.cursor[col] < list.length && list[pa.cursor[col]]._judged) pa.cursor[col]++;
     }
+  }
+
+  function press(col, t) {
+    advance(t, col, true);
+  }
+
+  function release(col, t) {
+    advance(t, col, false);
   }
 
   // ---------------------------------------------------------------- 开局 / 收局
@@ -282,6 +308,7 @@
       notes,
       byCol,
       cursor: [0, 0, 0, 0],
+      lastJudged: [-Infinity, -Infinity, -Infinity, -Infinity],
       hold: [null, null, null, null],
       counts: { max: 0, great: 0, good: 0, ok: 0, meh: 0, miss: 0 },
       judged: 0,
