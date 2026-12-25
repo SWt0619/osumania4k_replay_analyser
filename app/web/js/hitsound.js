@@ -178,7 +178,7 @@
           src.playbackRate.value = 0.97 + Math.random() * 0.06;
         }
         src.connect(local);
-        local.connect(hitGain);
+        local.connect(master);
         src.onended = function () {
           var i = live.indexOf(src);
           if (i >= 0) live.splice(i, 1);
