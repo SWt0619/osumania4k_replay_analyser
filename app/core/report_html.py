@@ -50,11 +50,22 @@ def build_report_html(data: dict) -> str:
     # （段位估算依赖服务端接口与 ES module，本来就不进单文件报告。）
     page = re.sub(r'<script\b[^>]*\bsrc="[^"]*"[^>]*>\s*</script>\s*', "", page)
 
-    # 报告里不需要的东西：空状态、导入按钮、曲库状态条。
-    # 按 id 匹配、只给起始标签补一个 hidden，不去比对 class —— 页面以后多挂一个 class，
-    # 精确字符串就失配了（曲库状态条就这样残留过一次）。
-    for element_id in ("emptyState", "btnImport", "libChip"):
+    # 离线报告无法访问 /static/img/logo.svg，把品牌图标直接内联成 data URI
+    logo_path = os.path.join(paths.WEB_DIR, "img", "logo.svg")
+    if os.path.isfile(logo_path):
+        import base64
+
+        logo_b64 = base64.b64encode(_read(logo_path).encode("utf-8")).decode("ascii")
+        page = page.replace("/static/img/logo.svg", "data:image/svg+xml;base64," + logo_b64)
+
+    # 报告里不需要的在线交互控件：空状态、导入按钮、曲库状态条、在线页签与对比/跟打按钮。
+    # 按 id / data-tab 匹配、只给起始标签补 hidden，避免因 class 变动漏掉。
+    for element_id in ("emptyState", "btnImport", "libChip", "judgeToggle", "btnHelp",
+                       "btnCompare", "btnPlayalong", "btnHideLowConf", "playerControls"):
         page = re.sub(r'(<[a-z]+\b[^>]*\bid="%s")' % element_id,
+                      r'\1 hidden', page, count=1)
+    for tab_name in ("progress", "finder", "settings"):
+        page = re.sub(r'(<button\b[^>]*\bdata-tab="%s")' % tab_name,
                       r'\1 hidden', page, count=1)
 
     payload = (
@@ -77,7 +88,9 @@ def build_report_html(data: dict) -> str:
         data["beatmap"]["title"],
         data["beatmap"]["difficulty"],
     )
-    page = re.sub(r"<title>.*?</title>", "<title>" + html_mod.escape(title) + "</title>", page, count=1)
+    # 必须用 lambda：曲名/难度里包含 \o/、\1 等反斜杠时，re.sub 字符串替换会抛 re.error
+    safe_title = "<title>" + html_mod.escape(title) + "</title>"
+    page = re.sub(r"<title>.*?</title>", lambda _m: safe_title, page, count=1)
     return page
 
 
