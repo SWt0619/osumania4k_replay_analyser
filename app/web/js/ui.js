@@ -5,11 +5,11 @@
   const $ = (id) => document.getElementById(id);
 
   const CATS = {
-    ability: { label: "超出能力范围", short: "能力", color: "var(--cat-ability)", cssVar: "--cat-ability", hex: "#ff9f6e" },
-    rhythm: { label: "节奏感弱", short: "节奏", color: "var(--cat-rhythm)", cssVar: "--cat-rhythm", hex: "#6ee7ff" },
-    distraction: { label: "分神", short: "分神", color: "var(--cat-distraction)", cssVar: "--cat-distraction", hex: "#c792ff" },
+    ability: { label: "超出能力范围", short: "能力", color: "var(--cat-ability)", cssVar: "--cat-ability", hex: "#ff9955" },
+    rhythm: { label: "节奏感弱", short: "节奏", color: "var(--cat-rhythm)", cssVar: "--cat-rhythm", hex: "#55ccff" },
+    distraction: { label: "分神", short: "分神", color: "var(--cat-distraction)", cssVar: "--cat-distraction", hex: "#c888ff" },
     // 第四类：三类签名都不成立的孤立小失误。放在最后 —— 图例顺序即"从最该管到最不用管"
-    slip: { label: "随机失手", short: "失手", color: "var(--cat-slip)", cssVar: "--cat-slip", hex: "#8b93b5" },
+    slip: { label: "随机失手", short: "失手", color: "var(--cat-slip)", cssVar: "--cat-slip", hex: "#948aa8" },
   };
 
   // 画 canvas（甜甜圈）用的实色：优先读当前主题的 CSS 变量，
@@ -39,19 +39,21 @@
       }
     };
     return {
-      text: pick("--text", "#eceffd"),
-      dim: pick("--dim", "#a8afcb"),
+      text: pick("--text", "#f6f1f6"),
+      dim: pick("--dim", "#bcaec4"),
       // 网格线跟描边走，不写死白色：面板底色一旦调浅，白网格会直接隐形
-      grid: pick("--stroke", "rgba(255,255,255,0.10)"),
-      accent: pick("--accent", "#7c5cff"),
-      accent2: pick("--accent-2", "#22d3ee"),
-      warn: pick("--warn", "#ffd479"),
-      ability: pick("--cat-ability", "#ff9f6e"),
-      rhythm: pick("--cat-rhythm", "#6ee7ff"),
-      distraction: pick("--cat-distraction", "#c792ff"),
-      miss: pick("--j-miss", "#ff6b8a"),
-      laneBg: pick("--lane-bg", "rgba(0,0,0,0.95)"),
-      laneLine: pick("--lane-line", "rgba(255,255,255,0.12)"),
+      grid: pick("--stroke", "rgba(255,204,230,0.11)"),
+      accent: pick("--accent", "#ff66aa"),
+      accent2: pick("--accent-2", "#66ccff"),
+      warn: pick("--warn", "#ffbb44"),
+      ability: pick("--cat-ability", "#ff9955"),
+      rhythm: pick("--cat-rhythm", "#55ccff"),
+      distraction: pick("--cat-distraction", "#c888ff"),
+      j50: pick("--j-50", "#c077ff"),
+      miss: pick("--j-miss", "#ff4d6d"),
+      laneBg: pick("--lane-bg", "rgba(10,8,13,0.96)"),
+      laneLine: pick("--lane-line", "rgba(255,255,255,0.13)"),
+      donutTrack: pick("--donut-track", "rgba(255,255,255,0.08)"),
       bg: "transparent",
     };
   }
@@ -90,6 +92,16 @@
     const m = Math.floor(total / 60);
     const s = total % 60;
     return m + ":" + pad(s);
+  }
+
+  // 带毫秒的时间戳（失误清单用）：统一先对毫秒取整再拆秒与毫秒，
+  // 避免 fmtTime 四舍五入导致 .500~.999 全部多算一秒（或出现 .1000）。
+  function fmtTimeMs(ms) {
+    if (ms === null || ms === undefined || isNaN(ms)) return "—";
+    const rounded = Math.max(0, Math.round(Number(ms)));
+    const sec = Math.floor(rounded / 1000);
+    const rem = rounded % 1000;
+    return Math.floor(sec / 60) + ":" + pad(sec % 60) + "." + String(rem).padStart(3, "0");
   }
 
   function fmtSigned(v, digits) {
@@ -197,7 +209,7 @@
     } catch (e) {
       return null;
     }
-    if (!res || !res.ok) return null;
+    if (!res || !res.ok || (window.App && window.App.state && window.App.state.data !== data)) return null;
     cell.textContent = res.label;
     const speed = rate === 1 ? "原速" : (rate > 1 ? "DT " : "HT ") + rate.toFixed(2) + "×";
     const parts = [];
@@ -224,9 +236,8 @@
     return res;
   }
 
-  // 键型构成：把块级粗分类按物件数汇总成一条堆叠条 + 图例。
-  // 四大类的颜色固定，和「分段」里的颜色一致，方便对上号。
-  const PATTERN_COLORS = { stack: "#f472b6", cut: "#7c5cff", spam: "#22d3ee", tech: "#fbbf24", ln: "#34d399", calm: "#94a3b8" };
+  // 键型构成：把块级粗分类按物件数汇总成一条堆叠条 + 图例（osu! 配色）
+  const PATTERN_COLORS = { stack: "#ff66aa", cut: "#66ccff", spam: "#a78bfa", tech: "#ffcc22", ln: "#55dd88", calm: "#948aa8" };
 
   // 这里的 lnShare 是"长条音符占全部音符的比例"，和玩家数出来的 RC/LN 对得上。
   // （键型块的比例会低不少：长条在块里稀疏，一张 40% 长条的图按块只数得出 29%。）
@@ -247,12 +258,13 @@
     if (!bar || !legend) return;
     clearNode(bar);
     clearNode(legend);
+    const card = $("patternCard");
     const items = (data && data.patternShare) || [];
     if (!items.length) {
-      const card = $("patternCard");
       if (card) card.hidden = true;
       return;
     }
+    if (card) card.hidden = false;
     // 整图大类：LN 占压倒性就是 LN 图，RC 与 LN 都不占压倒性就是 Hybrid
     const mc = $("mapClass");
     if (mc) {
@@ -369,14 +381,12 @@
     if (tip && a.vibro) tip.hidden = false;
   }
 
-  // V1 视图没有后端算好的 ScoreV1 字段：优先用投影里的“当前分数”，
-  // 投影缺失时退回回放头记录的分数。两种都不是时返回 null，宁可不显示也不写 0。
-  function scoreV1Of(data) {
-    const pj = data && data.projection;
-    const cur = pj && pj.current && pj.current.score;
-    if (Number.isFinite(cur) && cur > 0) return cur;
-    const raw = Number(data && data.replay && data.replay.score);
-    return Number.isFinite(raw) && raw > 0 ? raw : null;
+  function modelScore(data) {
+    const sm = data.summary || {};
+    if (data.judgeMode === "v2" || data.judgeMode === "classic") {
+      return data.judgeModel === "lazer" ? sm.scoreV2Lazer : sm.scoreV2;
+    }
+    return data.projection && data.projection.current && data.projection.current.score;
   }
 
   // ---------------------------------------------------------------- 简易模式
@@ -413,10 +423,8 @@
         + fmtPct(sm.accuracy) + " · UR " + Number(sm.ur || 0).toFixed(0)
       : "";
 
-    // 圆环：按**评级**给角度，不再拿准确率硬映射 ——
-    // 99.9% 和 98.5% 在圆环上几乎看不出差别，评级才是有信息量的那一层。
-    // A+ 及以上画满 360°，从 A 开始逐级递减。
-    const RING_RATIO = { S: 1, "A+": 1, A: 0.84, B: 0.68, C: 0.52, D: 0.36 };
+    // 圆环按官方 osu! 评级给角度：SS / S 满圈，往下逐级递减，与回放原分评级口径统一。
+    const RING_RATIO = { SSH: 1, SH: 1, SS: 1, S: 1, A: 0.84, B: 0.68, C: 0.52, D: 0.36, F: 0.12 };
     const circumference = 2 * Math.PI * 50;
     const graded = RING_RATIO[ev.grade];
     const ratio = graded !== undefined ? graded : Math.max(0.02, Math.min(1, (sm.accuracy || 0) / 100));
@@ -432,36 +440,24 @@
     const badges = $("heroBadges");
     clearNode(badges);
 
-    // V1 挂 ScoreV1，V2 挂 ScoreV2；两者只出现一个。
-    // 同一个准确率被标成两种口径，正是之前 V1/V2 被混用的原因。
-    const v2 = sm.scoreV2;
-    if ((data.judgeMode === "v2" || data.judgeMode === "classic") && v2 !== undefined && v2 !== null) {
-      const wrap = el("div", "badge badge-v2");
-      wrap.appendChild(el("span", null, data.judgeMode === "classic" ? "Score V2 · Classic" : "Score V2"));
-      wrap.appendChild(el("strong", null, fmtInt(v2)));
-      const g2 = el("em", "badge-grade", String(sm.gradeV2 || ""));
-      wrap.appendChild(g2);
-      wrap.title =
-        "Score V2 = 20 万连击分 + 80 万准度分（osu! 现行计分）\n" +
-        "准度分 = 800,000 × 准确率^(2+2×准确率)，准确率 = Σ判定分 / (305 × 判定次数)\n" +
-        "判定分 MAX=305 / 300=300 / 200=200 / 100=100 / 50=50 / MISS=0；长按算头 + 尾两次判定\n" +
-        "连击分 = 200,000 × Σ(判定值 × log4 连击倍率) / Σ(300 × log4 连击倍率)";
+    const original = sm.native && Number.isFinite(sm.originalScore);
+    const score = original ? sm.originalScore : modelScore(data);
+    if (Number.isFinite(score)) {
+      const wrap = el("div", "badge " + (data.judgeMode === "v1" ? "badge-v1" : "badge-v2"));
+      const label = original ? "回放原分" : (data.judgeMode === "v1" ? "V1 换算" : "V2 换算");
+      wrap.appendChild(el("span", null, label));
+      wrap.appendChild(el("strong", null, fmtInt(score)));
+      if (sm.rank) wrap.appendChild(el("em", "badge-grade", sm.rank));
+      wrap.title = (original ? "分数取自回放。 " : "按当前口径重算。 ") +
+        (sm.rankSource === "replay" ? "评级取自回放。" : "评级按判定分布估算。");
       badges.appendChild(wrap);
-    } else if (data.judgeMode !== "v2") {
-      const v1 = scoreV1Of(data);
-      if (v1 !== null) {
-        const wrap = el("div", "badge badge-v1");
-        wrap.appendChild(el("span", null, "Score V1"));
-        wrap.appendChild(el("strong", null, fmtInt(v1)));
-        wrap.title = "Score V1 = 回放里记录的实际分数（长条只算一次判定）";
-        badges.appendChild(wrap);
-      }
     }
 
     (ev.badges || []).forEach((b) => {
       const wrap = el("div", "badge");
-      wrap.appendChild(el("span", null, b.label));
-      wrap.appendChild(el("strong", null, b.value));
+      const recorded = b.key === "combo" && original && Number.isFinite(sm.originalCombo);
+      wrap.appendChild(el("span", null, recorded ? "最大连击（回放）" : b.label));
+      wrap.appendChild(el("strong", null, recorded ? String(sm.originalCombo) : b.value));
       badges.appendChild(wrap);
     });
 
@@ -651,7 +647,7 @@
     const dAcc = Number(cur.accuracy) - Number(last.acc || 0);
     const dUr = Number(cur.ur) - Number(last.ur || 0);
     $("progressMeta").textContent =
-      "第 " + (past.length + 1) + " 次 · " + (rate === 1 ? "原速" : rate.toFixed(2) + "×") + " · V1";
+      "第 " + ((hist.previousCount ?? past.length) + 1) + " 次 · " + (rate === 1 ? "原速" : rate.toFixed(2) + "×") + " · V1";
 
     const accTxt = fmtPct(cur.accuracy);
     const urTxt = Number(cur.ur || 0).toFixed(0);
@@ -701,7 +697,7 @@
     ctx.setLineDash([]);
     ctx.beginPath();
     ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.strokeStyle = "rgba(255,255,255,0.07)";
+    ctx.strokeStyle = readTheme().donutTrack || "rgba(255,255,255,0.08)";
     ctx.lineWidth = lineWidth;
     ctx.stroke();
 
@@ -750,13 +746,19 @@
     const strip = $("catStats");
     clearNode(strip);
     const prof = cat.profile || {};
-    // UR 在顶栏的徽章里已经有了，这里只放两张顶栏没有的：整局偏移与稳定上限
+    // UR 在顶栏徽章里已经有了，这里只放两项补充指标：整局偏移与本图掉准分界
+    const hasCeiling = Number(prof.ceiling) > 0;
     const items = [
-      { b: fmtSigned(prof.global_bias, 1) + "ms", s: "整局偏移" },
-      { b: prof.ceiling ? Number(prof.ceiling).toFixed(1) : "—", s: "稳定上限 NPS" },
+      { b: fmtSigned(prof.global_bias, 1) + "ms", s: "整局偏移", tip: "带符号中位偏差：负 = 整体打早，正 = 整体打晚。" },
+      {
+        b: hasCeiling ? Number(prof.ceiling).toFixed(1) + " NPS" : "未触及",
+        s: "本图掉准分界",
+        tip: "仅代表本张谱面内失误率开始明显上升的密度分界，并非绝对手速上限；显示「未触及」表示本局全程未撞到密度瓶颈。",
+      },
     ];
     items.forEach((it) => {
       const box = el("div", "st");
+      if (it.tip) box.title = it.tip;
       box.appendChild(el("b", null, it.b));
       box.appendChild(el("span", null, it.s));
       strip.appendChild(box);
@@ -780,23 +782,28 @@
       ["NPS 均 / 峰", bm.nps + " / " + bm.peakNps],
       ["Mod", rp.mods || "无"],
     ];
-    // 只展示当前口径的统计：V1 不出现任何 V2 字段，V2 也不再并排显示 V1，
-    // 避免同一个准确率被标成两种口径。
+    if (sm.native && Number.isFinite(sm.originalScore)) {
+      rows.push(["回放原分", fmtInt(sm.originalScore)], ["回放最大连击", fmtInt(sm.originalCombo)]);
+      if (Number.isFinite(rp.scoreWithoutMods) && rp.scoreWithoutMods !== sm.originalScore) {
+        rows.push(["回放分（无模组加成）", fmtInt(rp.scoreWithoutMods)]);
+      }
+      const check = rp.verified;
+      if (check) {
+        const diff = Object.values(check.differences || {}).reduce((sum, n) => sum + Math.abs(n), 0) / 2;
+        rows.push(["判定核对 · " + String(check.mode || "").toUpperCase(), !check.comparable
+          ? "总数不符，无法比较" : check.exact ? "六档一致" : "六档计数差 " + diff]);
+      }
+    }
+    const mode = String(data.judgeMode || "v1").toUpperCase();
+    rows.push(["准确率 · " + mode, fmtPct(sm.accuracy)]);
     if (data.judgeMode === "v2" || data.judgeMode === "classic") {
-      rows.push(
-        ["准确率 " + (data.judgeMode === "classic" ? "Classic" : "V2"), fmtPct(sm.accuracy)],
-        ["V2 分 stable", fmtInt(sm.scoreV2) + (sm.gradeV2 ? " " + sm.gradeV2 : "")],
-        ["V2 分 lazer", fmtInt(sm.scoreV2Lazer)]
-      );
-    } else {
-      rows.push(["准确率 V1", fmtPct(sm.accuracy)]);
-      const v1 = scoreV1Of(data);
-      if (v1 !== null) rows.push(["Score V1", fmtInt(v1)]);
+      rows.push(["stable V2 重算", fmtInt(sm.scoreV2)], ["lazer 重算（无模组加成）", fmtInt(sm.scoreV2Lazer)]);
+    } else if (Number.isFinite(modelScore(data))) {
+      rows.push(["V1 重算", fmtInt(modelScore(data))]);
     }
     rows.push(
-      // V1 一件物件只算一次连击，面图上这个数会明显低于游戏结算屏（那边长条头尾都算），
-      // 标一下口径，免得玩家以为算漏了。
-      [data.judgeMode === "v1" ? "最大连击（按物件）" : "最大连击", String(sm.maxCombo)],
+      [sm.rankSource === "replay" ? "回放评级" : "换算评级", sm.rank || "—"],
+      ["重算最大连击", String(sm.maxCombo)],
       ["空按", String(sm.ghosts || 0)],
       ["分析耗时", (data.elapsedMs || 0) + " ms"]
     );
@@ -814,10 +821,6 @@
       d.appendChild(el("dd", null, v));
       kv.appendChild(d);
     });
-    // 这里刻意不显示「解析自检：重算结果与回放头有差异」：
-    // 回放头按 ScoreV1 记长按（按住的 tick 数进连击），本工具按 ScoreV2 只记头尾两次，
-    // 用 V2 打出来的回放必然对不上 —— 那是口径差异，不是解析出错。
-    // 比对数据本身仍留在 replay.verified 里，排查时能看。
   }
 
   // ---------------------------------------------------------------- 相似谱面
@@ -1008,6 +1011,9 @@
   // 抽出来是因为「此刻」卡片选中失误时要显示**和清单一样**的原文，两边各写一份迟早会分叉。
   function errorBits(err) {
     const bits = [];
+    if (err.part === "tail") bits.push("长条尾判");
+    if (err.part === "head") bits.push("长条头判");
+    if (err.part === "break") bits.push("长条中断");
     if (err.delta !== null && err.delta !== undefined) bits.push("偏差 " + fmtSigned(err.delta, 0) + "ms");
     if (err.pattern) bits.push(err.pattern);
     if (err.density) bits.push(Number(err.density).toFixed(1) + " NPS");
@@ -1024,7 +1030,7 @@
     // 同一时刻可能有多个物件（多押），列号必须一起记，否则点哪个都对不上
     li.dataset.c = String(err.column);
     li.dataset.key = Math.round(err.t) + ":" + err.column;
-    li.appendChild(el("span", "e-time", fmtTime(err.t) + "." + String(Math.round(err.t % 1000)).padStart(3, "0")));
+    li.appendChild(el("span", "e-time", fmtTimeMs(err.t)));
 
     li.appendChild(el("span", "e-judge j-" + judgementClass(err), err.judgementLabel || err.judgement));
 
@@ -1091,16 +1097,18 @@
 
   // ---------------------------------------------------------------- Toast / Loading
   let toastTimer = null;
+  let toastHideTimer = null;
   function toast(msg, bad) {
     const t = $("toast");
+    clearTimeout(toastTimer);
+    clearTimeout(toastHideTimer);
     t.textContent = msg;
     t.classList.toggle("bad", !!bad);
     t.hidden = false;
     requestAnimationFrame(() => t.classList.add("show"));
-    clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       t.classList.remove("show");
-      setTimeout(() => (t.hidden = true), 260);
+      toastHideTimer = setTimeout(() => (t.hidden = true), 260);
     }, bad ? 4200 : 2400);
   }
 
