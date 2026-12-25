@@ -93,7 +93,7 @@
       saveByLink(jobId, label);
       return Promise.resolve(true);
     }
-    if (bar) bar.update(TASK, { percent: 99, detail: "正在保存到本机…" });
+    if (bar) bar.update(TASK, { percent: 0.99, detail: "正在保存到本机…" });
     return fetch(url).then(function (res) {
       if (!res.ok) throw new Error("HTTP " + res.status);
       return res.blob();
@@ -103,12 +103,17 @@
     });
   }
 
-  // 直链兜底：Content-Disposition 是 attachment，导航过去只会下载，页面不动
+  // 直链兜底：在新标签页打开，避免镜像返回错误页时顶掉当前分析页并触发 /api/bye 杀掉本地服务
   function viaBrowser(url) {
-    try {
-      window.location.assign(url);
-    } catch (e) {
-      window.open(url, "_blank", "noopener");
+    var win = window.open(url, "_blank", "noopener");
+    if (!win) {
+      var a = document.createElement("a");
+      a.href = url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
     }
   }
 
@@ -136,8 +141,8 @@
             var total = Number(info.total) || 0;
             var got = Number(info.received) || 0;
             bar.update(TASK, {
-              // 总大小还没探到时不报百分比，进度条自己走
-              percent: total ? Math.min(99, Math.round(got * 100 / total)) : null,
+              // UI.tasks.update 接收 0..1 的比例；总大小未知时传 null 显示不确定态
+              percent: total > 0 ? Math.min(0.99, got / total) : null,
               detail: total ? fmt(got) + " / " + fmt(total) : fmt(got),
             });
           }
