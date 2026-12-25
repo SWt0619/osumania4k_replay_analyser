@@ -23,37 +23,14 @@ from __future__ import annotations
 import bisect
 import itertools
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from . import mania_engine
+from . import mania_engine, scoring
+from .scoring import V1_WEIGHTS, V2_ACC_VALUE, V2_COMBO_VALUE, Event, combo_multiplier
 from .beatmap import Beatmap, HitObject, judge_offset, judgement_windows, judge_with_windows
 from .osr import PressEvent, ReleaseEvent
 
-# ScoreV1 的判定权重：300/MAX 同权，200=2/3，100=1/3，50=1/6，MISS=0。
-# 用精确分数而不是 0.667/0.333/0.167 —— 后者在大谱面上会累积出千分之几的偏差，
-# 而官方公式就是 200/300、100/300、50/300。
-V1_WEIGHTS = {"perfect": 1.0, "great": 1.0, "good": 2 / 3, "ok": 1 / 3, "meh": 1 / 6, "miss": 0.0}
-
-# 长条体中的连击 tick 间隔（毫秒）：与 mania_engine 的模拟共用同一个值，
-# 两处各写一个数迟早会分叉，连击和判定就对不上了。
 LN_TICK_MS = mania_engine.LN_TICK_MS
-
-# ---------------------------------------------------------------------------
-# ScoreV2 常量
-#
-# 依据：
-#   * osu! 官方 wiki「Hold note」：ScoreV2 下长按的头和尾**分别**判定，
-#     中间按住不再每 tick 加连击（一个长按恰好 2 次判定、2 点连击）。
-#   * osu! 官方 wiki「Scoring」：判定分表 + 连击/准度两段式结构。
-#   * mania ScoreV2 专题：连击倍率 log4、准度分 80 万、连击分 20 万。
-# ---------------------------------------------------------------------------
-
-# 准度口径的判定分：MAX 比 300 多 5 分，所以只有全 MAX 才有 100% 准确率
-V2_ACC_VALUE = {"perfect": 305, "great": 300, "good": 200, "ok": 100, "meh": 50, "miss": 0}
-# 连击口径的判定分：这里**彩 300 和黄 300 都是 300**（只有准度口径才区分 305）
-V2_COMBO_VALUE = {"perfect": 300, "great": 300, "good": 200, "ok": 100, "meh": 50, "miss": 0}
-
-# 连击倍率的封顶：连击数超过 400 之后倍率不再增长（log4 400）
 COMBO_MULT_CAP = 400
 
 # 长条尾判的时序：
@@ -62,18 +39,6 @@ COMBO_MULT_CAP = 400
 #   "last"  —— 旧实现：取最后一次松手，体中松手后再按回可以拿到更好的尾判。
 # 出问题需要回退时，把这里改成 "last" 即可，两套代码都保留。
 HOLD_TAIL_POLICY = "first"
-
-
-def combo_multiplier(combo: int) -> float:
-    """ScoreV2 的连击倍率。
-
-    连击数 ≤ 1 时是 0.5；2..400 是 log4(连击数)；超过 400 固定 log4(400)。
-    """
-    if combo <= 1:
-        return 0.5
-    if combo > COMBO_MULT_CAP:
-        return math.log(COMBO_MULT_CAP, 4)
-    return math.log(combo, 4)
 
 
 def max_combo_from(judgements) -> int:
@@ -129,6 +94,10 @@ class JudgedNote:
     judgement_classic: str = ""
     body_break: bool = False             # 长条体中松过手（官方会封顶 MEH 并断连）
     dropped: bool = False                # V1 下整条掉判定（提前松到窗口外）
+
+    break_at: float | None = None
+    error_part: str = ""   # 错因视图中的 head / tail / break
+    head_time: float | None = None
 
     SEVERITY = {"perfect": 0, "great": 0, "good": 1, "ok": 2, "meh": 2, "miss": 3}
 
@@ -197,203 +166,86 @@ class MatchResult:
     beatmap: Beatmap
     od: float
     windows: dict[str, float] = field(default_factory=dict)
-    # 判定**产生**的顺序（判定名）。分数里的 bonus 是逐条累积的，同一时刻的和弦里
-    # 谁先判会改变后面每一下的 bonus —— 按物件顺序算分，实测中位差 219 分；
-    # 按这个顺序算，中位差 0。所以算分要用它，不要用 notes 的顺序。
     judge_order: list[str] = field(default_factory=list)
+    # 各模式的输入归属、偏差、空按及结算顺序独立保存。
+    streams: dict[str, list[Event]] = field(default_factory=dict)
+    mode_notes: dict[str, list[JudgedNote]] = field(default_factory=dict)
+    mode_ghosts: dict[str, list[GhostPress]] = field(default_factory=dict)
+    mode_windows: dict[str, dict[str, float]] = field(default_factory=dict)
 
-    # ---- 汇总 -----------------------------------------------------------
+    def for_mode(self, mode: str) -> MatchResult:
+        return replace(self, notes=self.mode_notes.get(mode, self.notes),
+                       ghosts=self.mode_ghosts.get(mode, self.ghosts),
+                       windows=self.mode_windows.get(mode, self.windows))
+
+    def events(self, mode: str = "v1") -> list[Event]:
+        if mode in self.streams:
+            return self.streams[mode]
+        # 手工构造和旧事件式入口没有逐帧记录，按可用的实际输入补全。
+        stream = []
+        for n in self.mode_notes.get(mode, self.notes):
+            t, end, i = n.note_time, n.end_time, n.obj_index
+            at = n.press_time if n.press_time is not None else t
+            if mode == "v1":
+                if n.is_hold and end is not None:
+                    if n.press_time is not None and not n.body_break:
+                        stop = min(end, end + (n.release_delta or 0))
+                        tick = at + LN_TICK_MS
+                        while tick < stop:
+                            stream.append(Event(i, "tick", tick, tick))
+                            tick += LN_TICK_MS
+                    at = end + (n.release_delta or 0)
+                stream.append(Event(i, "hold" if n.is_hold else "tap", t, at, n.judgement, n.delta))
+            else:
+                head = n.head_judgement_classic if mode == "classic" else n.head_judgement
+                stream.append(Event(i, "head" if n.is_hold else "tap", t, at, head, n.delta))
+                if n.is_hold and end is not None:
+                    tail = n.tail_judgement_classic if mode == "classic" else n.tail_judgement
+                    stream.append(Event(i, "tail", end, end + (n.release_delta or 0),
+                                        tail or "miss", n.release_delta))
+            if n.body_break:
+                broken = n.break_at if n.break_at is not None else (end or t) + (n.release_delta or 0)
+                stream.append(Event(i, "break", broken, broken))
+        stream.sort(key=lambda e: e.at)
+        self.streams[mode] = stream
+        return stream
+
     def counts(self, mode: str = "v1") -> dict[str, int]:
-        """判定数量。V1 按物件数，V2 / Classic 按判定单位数（长条算头尾两次）。"""
-        out = {k: 0 for k in ("perfect", "great", "good", "ok", "meh", "miss")}
-        if mode in ("v2", "classic"):
-            for _t, j, _b in self.units(mode):
-                out[j] = out.get(j, 0) + 1
-            return out
-        for n in self.notes:
-            out[n.judgement] = out.get(n.judgement, 0) + 1
+        out = dict.fromkeys(scoring.GRADES, 0)
+        for e in self.events(mode):
+            if e.result:
+                out[e.result] += 1
         return out
 
     def accuracy(self, mode: str = "v1") -> float:
-        """加权准确率（百分比）。
-
-        V1 用官方 ScoreV1 公式：
-            (300*(MAX+300) + 200*GOOD + 100*OK + 50*MEH) / (300 * 总物件数)
-        V2 / Classic 用官方 ScoreV2 口径：MAX 比 300 多 5 分，长条算头尾两个判定。
-        """
-        if mode in ("v2", "classic"):
-            units = self.units(mode)
-            if not units:
-                return 0.0
-            total = sum(V2_ACC_VALUE.get(j, 0) for _t, j, _b in units)
-            return total / (305.0 * len(units)) * 100.0
-        if not self.notes:
+        counts = self.counts(mode)
+        total = sum(counts.values())
+        if not total:
             return 0.0
-        total = sum(v1_weight(n) for n in self.notes)
-        return total / len(self.notes) * 100.0
-
-    # ---- ScoreV2 -------------------------------------------------------
-    #
-    # 结构（osu! 官方 wiki「Scoring」+ mania ScoreV2 专题）：
-    #     总分 = 连击分 + 准度分
-    #     连击分 = 200,000 × 实际连击参数 / 理论最大连击参数
-    #              单个判定 = 判定数值 × 连击倍率(连击数)
-    #              理论最大 = Σ 300 × 连击倍率(i)，i = 1..总判定数
-    #     准度分   = 800,000 × 准确率^(2 + 2×准确率) × 已判定数/总判定数
-    #     准确率   = Σ判定分 / (305 × 总判定数)
-    # 与 ScoreV1 最大的结构差异：**一个长按算两次判定**（头 + 尾），
-    # 所以总判定数 = 普通音符数 + 2 × 长按数，而不是物件数。
-    # ------------------------------------------------------------------
+        values = V2_COMBO_VALUE if mode == "v1" else V2_ACC_VALUE
+        return sum(values[k] * v for k, v in counts.items()) / (values["perfect"] * total) * 100
 
     def units(self, mode: str = "v2") -> list[tuple[float, str, bool]]:
-        """ScoreV2 / Classic 的判定单位序列，按时间升序。
-
-        每个元素 = (判定时刻, 判定名, 是否断连)。长按展开成头 + 尾两个单位；
-        体中层松过手会把尾判封顶在 MEH，并且断连，但**不算 MISS**（lazer 的 hold break 口径）。
-        Classic 只是把窗口换成 stable 的，结构仍是头尾分判。
-        """
-        units: list[tuple[float, str, bool]] = []
-        classic = mode == "classic"
-        for n in self.notes:
-            head = (
-                (n.head_judgement_classic or n.judgement)
-                if classic
-                else (n.head_judgement or n.judgement)
-            )
-            units.append((n.note_time, head, head == "miss"))
-            if not n.is_hold:
-                continue
-            tail = (
-                (n.tail_judgement_classic or head)
-                if classic
-                else (n.tail_judgement or head)
-            )
-            t = n.end_time if n.end_time is not None else n.note_time
-            units.append((t, tail, n.body_break or tail == "miss"))
-        units.sort(key=lambda u: u[0])
-        return units
+        return [(e.at, e.result, e.breaks) for e in self.events(mode) if e.result]
 
     def score_v2_parts(self, mode: str = "v2") -> dict:
-        """ScoreV2 的两段（准度 / 连击比例），stable 与 lazer 两种配比共用。"""
-        units = self.units(mode)
-        if not units:
-            return {"accuracy": 0.0, "comboRatio": 0.0, "judgements": 0, "units": 0}
-
-        total_units = len(units)
-        acc_sum = sum(V2_ACC_VALUE.get(j, 0) for _t, j, _b in units)
-        accuracy = acc_sum / (305.0 * total_units)
-
-        # 实际连击参数：按时间顺序推进连击，断连处归零
-        got = 0.0
-        combo = 0
-        for _t, j, brk in units:
-            if brk:
-                combo = 0
-                continue
-            combo += 1
-            got += V2_COMBO_VALUE.get(j, 0) * combo_multiplier(combo)
-        # 理论最大连击参数：全连且每一击都是 300
-        ideal = 300.0 * sum(combo_multiplier(c) for c in range(1, total_units + 1))
-
-        return {
-            "accuracy": accuracy,
-            "comboRatio": (got / ideal) if ideal > 0 else 0.0,
-            "judgements": total_units,
-            "maxCombo": combo,
-        }
+        return scoring.v2_parts(self.events("classic" if mode == "classic" else "v2"))
 
     def score_v2(self, lazer: bool = False, mode: str = "v2") -> tuple[int, str]:
-        """ScoreV2 总分与评级。
-
-        lazer=False（默认）：osu!stable 的 ScoreV2 —— 20 万连击 + 80 万准度。
-        lazer=True：osu!lazer 的标准分 —— 1 万连击 + 99 万准度。
-        两者共用同一套准确率与连击比例，只是配比不同。
-        """
+        mode = "classic" if mode == "classic" else "v2"
         p = self.score_v2_parts(mode)
-        if not p["judgements"]:
-            return 0, "D"
-        acc = p["accuracy"]
-        # 准度分的核心是 acc^(2+2·acc)：acc=1 时取满，acc=0.9 时约 0.9^3.8≈0.68，
-        # 所以 ScoreV2 对准确率下降的惩罚远比线性"acc × 100 万"更狠。
-        acc_portion = acc ** (2 + 2 * acc)
-        combo_w, acc_w = (10_000, 990_000) if lazer else (200_000, 800_000)
-        score = int(round(combo_w * p["comboRatio"] + acc_w * acc_portion))
-        return score, score_v2_grade(acc)
+        return (scoring.v2_score(p["accuracy"], p["comboRatio"], lazer=lazer),
+                scoring.grade(p["accuracy"], self.counts(mode)))
 
     def max_combo(self, mode: str = "v1") -> int:
-        """最长连击。V1 按物件、V2 / Classic 按头尾两个单位。
-
-        V2 / Classic 下体中层松手会断连（即使尾判是 MEH），所以不能只看判定名。
-
-        长条**体中每 100ms 一个 tick 也计入连击**（官方 ManiaHoldNote 的 combo tick）：
-        只算头尾的话，面条图的最大连击会比游戏少一两千——实测一张 96% 长条的图
-        算 485、游戏是 708；补上 tick 之后 707。tick 从按下的位置起算，到松手或
-        长条结尾为止，中途断过的长条不补（不知道断点在哪，宁少不多）。
-        """
-        events: list[tuple[float, bool]] = []   # (时刻, 是否续上连击)
-        # 连击按**物件**算：一个长条是 1 个 combo（不是头尾两个），体中 tick 再逐个加。
-        # lazer 的 ScoreV2 虽然把长条拆成两次判定，但连击仍然一次——实测 1122 物件
-        # 508 长条的图，按头尾算会多出 500 多。
-        for n in self.notes:
-            if mode == "classic":
-                judgement = n.judgement_classic
-            elif mode == "v2":
-                judgement = n.judgement_v2 or n.judgement
-            else:
-                judgement = n.judgement
-            events.append((n.note_time, judgement != "miss"))
-
-        for n in self.notes:
-            if not n.is_hold or n.press_time is None or n.end_time is None:
-                continue
-            head = (n.head_judgement_classic or n.judgement) if mode == "classic" else (
-                n.head_judgement or n.judgement)
-            if head == "miss" or n.body_break:
-                continue
-            stop = n.end_time
-            if n.release_delta is not None:
-                stop = min(stop, n.end_time + n.release_delta)
-            t = n.press_time + LN_TICK_MS
-            while t < stop:
-                events.append((t, True))
-                t += LN_TICK_MS
-
-        events.sort(key=lambda e: (e[0], e[1]))   # 同一时刻先断后连，宁可少算
-        best = cur = 0
-        for _t, ok in events:
-            if not ok:
-                cur = 0
-                continue
-            cur += 1
-            best = max(best, cur)
-        return best
+        return scoring.peak_combo(self.events(mode))
 
     def deltas(self, mode: str = "v1") -> list[float]:
-        """击打误差序列。V2 / Classic 把长条尾判的误差也算进来（lazer 的 UR 口径）。"""
-        out = [n.delta for n in self.notes if n.delta is not None]
-        if mode in ("v2", "classic"):
-            classic = mode == "classic"
-            out += [
-                n.release_delta for n in self.notes
-                if n.is_hold and n.release_delta is not None
-                and (n.tail_judgement_classic if classic else n.tail_judgement) != "miss"
-            ]
-        return out
+        return [e.hit_delta for e in self.events(mode) if e.hit_delta is not None]
 
 
-def score_v2_grade(accuracy: float) -> str:
-    """ScoreV2 评级（按准确率，只有全 MAX 才能 SS）：SS / S≥95% / A≥90% / B≥80% / C≥70% / D。"""
-    if accuracy >= 0.999999:
-        return "SS"
-    if accuracy >= 0.95:
-        return "S"
-    if accuracy >= 0.90:
-        return "A"
-    if accuracy >= 0.80:
-        return "B"
-    if accuracy >= 0.70:
-        return "C"
-    return "D"
+def score_v2_grade(accuracy: float, counts=None) -> str:
+    return scoring.grade(accuracy, counts)
 
 
 # --------------------------------------------------------------------------- 配对
@@ -627,20 +479,15 @@ def _worse(a: str, b: str) -> str:
 
 def _hold_without_release(item: JudgedNote, windows: dict[str, float],
                           windows_v2: dict[str, float], algo: str) -> None:
-    """没有松手记录：按住到回放结束，尾判跟随头判。
-
-    这是"回放到结尾还按着"的正常情况（长条没结束就存档），不是漏接。
-    """
-    item.release_delta = 0.0
-    item.tail_judgement = item.head_judgement
-    item.judgement_v2 = item.head_judgement
+    """缺少实际松手，不能为长条构造零误差。"""
+    item.release_delta = None
+    item.tail_judgement = item.judgement_v2 = "miss"
     item.head_judgement_classic = (
         "miss" if item.delta is None else judge_with_windows(item.delta, windows)
     )
-    item.tail_judgement_classic = item.head_judgement_classic
-    item.judgement_classic = item.head_judgement_classic
-    item.judgement = _hold_judgement(item.delta, 0.0, windows, algo=algo)
-    item.dropped = item.judgement == "miss"
+    item.tail_judgement_classic = item.judgement_classic = "miss"
+    item.judgement = "miss"
+    item.dropped = True
 
 
 def _hold_with_release(item: JudgedNote, tail_rel: float, body_break: bool,
@@ -735,22 +582,19 @@ def _settle_hold(obj: HitObject, press_time: float, head: str,
                  body_break: bool | None = None) -> JudgedNote:
     """长条松开时结算判定（C 算法用）。
 
-    release_delta 为 None 表示回放里没有松手记录（一直按到结尾）：按 0 处理，
-    但仍然是"尾判跟随头判"的意思，不是"偏了 0 毫秒"的巧合。
+    release_delta 为 None 时没有有效松手，尾判记漏。
 
     体中层松过手会把尾判封顶在 MEH（对应官方 DrawableHoldNoteTail.GetCappedResult），
     并记 body_break；面条图里这条很关键，否则断开的尾巴会被算成 300。
     """
-    if release_delta is None:
-        release_delta = 0.0
     delta = press_time - obj.time
-    tail = judge_with_windows(release_delta, windows_v2, 1.5)
+    tail = "miss" if release_delta is None else judge_with_windows(release_delta, windows_v2, 1.5)
     if body_break is None:
-        body_break = release_delta < -windows["meh"]
+        body_break = release_delta is not None and release_delta < -windows["meh"]
     if (head == "miss" or body_break) and tail != "miss":
         tail = "meh"
     head_classic = judge_with_windows(delta, windows)
-    tail_classic = judge_with_windows(release_delta, windows, 1.5)
+    tail_classic = "miss" if release_delta is None else judge_with_windows(release_delta, windows, 1.5)
     if (head_classic == "miss" or body_break) and tail_classic != "miss":
         tail_classic = "meh"
     item = JudgedNote(
@@ -898,7 +742,7 @@ def _match_column(
     for t, kind in events:
         drain(t)
         if kind == 0:
-            # 新的一次按下：上一条还按着的长条到此为止（没有松手记录，按到结尾算）
+            # 新的一次按下：上一条还按着的长条到此为止（没有松手记录，尾判记漏）
             if active is not None:
                 out.append(_settle_hold(active, active_press, active_head, None,
                                         windows, windows_v2))
@@ -965,6 +809,11 @@ def _scaled_windows(windows: dict[str, float], mods: list[str] | None,
     全被判成 PERFECT，和游戏里差出一百多个。
     """
     mods = set(mods or [])
+    if half and hasattr(windows, "od"):
+        # 兼容接收 lazer_windows 返回值的调用方，保留未取整 OD。
+        from .beatmap import lazer_windows
+        speed = (rate or (0.75 if "HT" in mods else 1.5)) if mods & {"DT", "NC", "HT", "DC"} else 1.0
+        return lazer_windows(windows.od, speed, mods, classic=windows.classic)
     scale = 1.0
     if "HR" in mods:
         scale /= 1.4
@@ -978,8 +827,7 @@ def _scaled_windows(windows: dict[str, float], mods: list[str] | None,
     if scale == 1.0:
         return windows
     if half:
-        # lazer 的表是 `floor(区间) + 0.5`。它缩放的是**区间**，再取整、再补那半毫秒；
-        # 直接拿 16.5 × 1.35 会多出 0.8ms，边界上的音全被算宽一档（实测多 59 个 PERFECT）。
+        # 仅兼容没有 OD 信息的旧自定义表。正式 lazer 路径直接使用 OD 和倍率计算。
         out = {k: float(math.floor((v - 0.5) * scale) + 0.5) for k, v in windows.items()}
     else:
         out = {k: float(int(v * scale)) for k, v in windows.items()}
@@ -1022,64 +870,40 @@ def match_replay_frames(
     sim_v2 = mania_engine.simulate(objs, frames, windows_v2, score_v2=True,
                                    keys=keys, column_map=column_map)
 
-    by_index_v2 = {n.index: n for n in sim_v2.notes}
-    out: list[JudgedNote] = []
-    for state in sim_v1.notes:
-        obj = beatmap.objects[state.index]
-        v2 = by_index_v2.get(state.index)
-        # 头判：长条只有 ScoreV2 才真的产生头判（V1 是头尾合并），单点则直接取
-        # V2 那一遍的结果。不能拿 V1 的 `state.judgement` 顶替——两套状态机不只是
-        # 窗口不同，ScoreV2 还有「每帧每列预选」，同一击的归属都可能不一样。
-        # 实测一张 ScoreV2 的图：V1 把 140520 那一下给了更早的长条，140590 的单点
-        # 因此判漏；V2 按预选给了它、判 good，而这里若沿用 V1 就会把这一个报成 miss。
-        if v2 and state.is_hold:
-            head = v2.head_judgement or "miss"
-        else:
-            head = v2.judgement if v2 else state.judgement
-        tail = v2.judgement if state.is_hold and v2 else None
-        if state.is_hold and v2:
-            judgement_v2 = _worse(head, tail or "miss")
-        else:
-            judgement_v2 = v2.judgement if v2 else state.judgement
-
-        # Classic：stable 的窗口 + 头尾分判（我们自己的一种展示口径，不是官方模式）
-        delta = state.delta
-        release_delta = state.release_delta
-        head_classic = "miss" if delta is None else judge_with_windows(delta, windows)
-        tail_classic = None
-        if state.is_hold:
-            tail_classic = judge_with_windows(release_delta or 0.0, windows, 1.5)
-            if (head_classic == "miss" or state.was_broken) and tail_classic != "miss":
-                tail_classic = "meh"
-            judgement_classic = _worse(head_classic, tail_classic)
-        else:
-            judgement_classic = head_classic
-
-        item = JudgedNote(
-            index=state.index, obj_index=state.index, column=obj.column,
-            note_time=obj.time, is_hold=obj.is_hold, end_time=obj.end_time,
-            judgement=state.judgement,
-            delta=float(delta) if delta is not None else None,
-            press_time=float(state.press_time) if state.press_recorded else None,
-            release_delta=float(release_delta) if release_delta is not None else None,
-            head_judgement=head,
-            tail_judgement=tail,
-            judgement_v2=judgement_v2,
-            head_judgement_classic=head_classic,
-            tail_judgement_classic=tail_classic,
-            judgement_classic=judgement_classic,
-            body_break=state.was_broken,
-        )
-        item.dropped = item.judgement == "miss"
-        out.append(item)
-
-    out.sort(key=lambda x: (x.note_time, x.column))
-    for i, item in enumerate(out):
-        item.index = i
-    ghosts = [GhostPress(time=float(t), column=c) for t, c in sim_v1.ghosts]
-    order = [sim_v1.notes[i].judgement for i in sim_v1.sequence]
-    return MatchResult(notes=out, ghosts=ghosts, beatmap=beatmap, od=od_value,
-                       windows=windows, judge_order=order)
+    a = {n.index: n for n in sim_v1.notes}
+    b = {n.index: n for n in sim_v2.notes}
+    v1_notes, v2_notes = [], []
+    for i, obj in enumerate(beatmap.objects):
+        one, two = a[i], b[i]
+        head = (two.head_judgement or "miss") if obj.is_hold else two.judgement
+        tail = two.judgement if obj.is_hold else None
+        cl_head = judge_with_windows(one.delta, windows) if one.delta is not None else "miss"
+        cl_tail = None
+        if obj.is_hold:
+            cl_tail = (judge_with_windows(one.release_delta, windows, 1.5)
+                       if one.release_delta is not None else "miss")
+            if (cl_head == "miss" or one.was_broken) and cl_tail != "miss":
+                cl_tail = "meh"
+        note = JudgedNote(
+            index=i, obj_index=i, column=obj.column, note_time=obj.time,
+            is_hold=obj.is_hold, end_time=obj.end_time, judgement=one.judgement,
+            delta=one.delta, press_time=one.first_press, release_delta=one.release_delta,
+            head_judgement=head, tail_judgement=tail, judgement_v2=_worse(head, tail or head),
+            head_judgement_classic=cl_head, tail_judgement_classic=cl_tail,
+            judgement_classic=_worse(cl_head, cl_tail or cl_head),
+            body_break=one.was_broken, break_at=one.break_at,
+            dropped=one.was_broken or one.judgement == "miss")
+        v1_notes.append(note)
+        v2_notes.append(replace(note, delta=two.delta, press_time=two.first_press,
+                                release_delta=two.release_delta, body_break=two.was_broken,
+                                break_at=two.break_at, dropped=two.judgement == "miss"))
+    ghosts = [GhostPress(t, c) for t, c in sim_v1.ghosts]
+    return MatchResult(notes=v1_notes, ghosts=ghosts, beatmap=beatmap, od=od_value,
+                       windows=windows, judge_order=[e.result for e in sim_v1.events if e.result],
+                       streams={"v1": sim_v1.events, "v2": sim_v2.events},
+                       mode_notes={"v1": v1_notes, "v2": v2_notes},
+                       mode_ghosts={"v1": ghosts, "v2": [GhostPress(t, c) for t, c in sim_v2.ghosts]},
+                       mode_windows={"v1": windows, "v2": windows_v2})
 
 
 def match_replay(
@@ -1170,25 +994,27 @@ def _make_hit(note: HitObject, press_time: float, delta: float, judgement: str) 
 # --------------------------------------------------------------------------- 自检
 
 
-def compare_with_header(match: MatchResult, header: dict[str, int]) -> dict:
-    """把重算的判定数与回放头对比（验证解析是否正确）。
-
-    回放头口径：mania 下 count300 含 MAX，count100=good，count50=meh。
-    """
-    mine = match.counts()
-    mine_300 = mine["perfect"] + mine["great"]
-    mine_100 = mine["good"]
-    mine_50 = mine["ok"] + mine["meh"]
-    header_300 = header.get("great", 0) + header.get("perfect", 0)
-    header_100 = header.get("good", 0)
-    header_50 = header.get("meh", 0) + header.get("ok", 0)
-    return {
-        "mine": {"300": mine_300, "100": mine_100, "50": mine_50, "miss": mine["miss"]},
-        "header": {"300": header_300, "100": header_100, "50": header_50, "miss": header.get("miss", 0)},
-        "match_300": mine_300 == header_300,
-        "match_100": mine_100 == header_100,
-        "match_50": mine_50 == header_50,
-        "match_miss": mine["miss"] == header.get("miss", 0),
-        "total_mine": len(match.notes),
-        "total_header": sum(header.get(k, 0) for k in ("perfect", "great", "good", "ok", "meh", "miss")),
-    }
+def compare_with_header(match: MatchResult, header: dict[str, int], mode: str | None = None) -> dict:
+    """先确认计数单位，再逐档验证。保留旧版四组字段供老报告读取。"""
+    recorded = {k: int(header.get(k, 0)) for k in scoring.GRADES}
+    size = sum(recorded.values())
+    n = len(match.notes)
+    split = n + sum(x.is_hold for x in match.notes)
+    if size == n and split != n:
+        mode = "v1"
+    elif size == split and split != n and mode != "classic":
+        mode = "v2"
+    elif mode not in ("v1", "classic", "v2"):
+        mode = "v1"
+    mine = match.counts(mode)
+    comparable = bool(size and sum(mine.values()) == size)
+    def grouped(c):
+        return {"300": c["perfect"] + c["great"], "100": c["good"],
+                "50": c["ok"] + c["meh"], "miss": c["miss"]}
+    a, b = grouped(mine), grouped(recorded)
+    return {"mine": a, "header": b, "mode": mode, "comparable": comparable,
+            "counts": mine, "recorded": recorded,
+            "exact": comparable and mine == recorded,
+            "differences": {k: mine[k] - recorded[k] for k in mine},
+            "total_mine": sum(mine.values()), "total_header": size,
+            **{"match_" + k: a[k] == b[k] for k in a}}
