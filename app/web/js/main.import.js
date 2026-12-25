@@ -50,7 +50,7 @@
     if (!healthData || !healthData.stale || staleCodeWarned) return;
     staleCodeWarned = true;
     App.beacon("stale-server-code", { assetV: healthData.assetV });
-    window.UI.toast("分析器还在跑旧代码（改完没重启），图表会缺内容。请双击「停止分析器.vbs」再双击「启动分析器.vbs」，然后刷新本页。", true);
+    window.UI.toast("分析器还在跑旧代码（改完没重启），图表会缺内容。请双击「停止分析器.exe」再双击「启动分析器.exe」，然后刷新本页。", true);
   }
 
   // 当前页面自己的资源版本号：从 <script src="...main.js?v=xxx"> 里读。
@@ -195,12 +195,15 @@
     App.state.importTicket = ticket;
     showLoading("正在读取文件…", () => {
       ticket.cancelled = true;
-      App.state.busy = false;
-      if (App.state.activeXhr) {
-        try { App.state.activeXhr.abort(); } catch (err) { /* 忽略 */ }
+      if (App.state.importTicket === ticket) {
+        App.state.busy = false;
+        if (App.state.activeXhr) {
+          try { App.state.activeXhr.abort(); } catch (err) { /* 忽略 */ }
+        }
+        App.state.activeXhr = null;
+        hideLoading();
+        stopWaiting();
       }
-      hideLoading();
-      stopWaiting();
       window.UI.toast("已取消");
     });
     setStage("正在读取文件");
@@ -208,31 +211,35 @@
     try {
       // 先探一下后端：连不上就别把大文件丢过去干等
       const health = await window.API.health(4000);
+      if (ticket.cancelled || App.state.importTicket !== ticket) return;
       await checkFrontendVersion(health);
       warnIfStaleCode(health);
       setStage("正在读取文件");
       const b64 = await window.API.fileToBase64(file);
+      if (ticket.cancelled || App.state.importTicket !== ticket) return;
       App.state.replayBase64 = b64;
       const data = await uploadReplay(b64, ticket);
-      if (ticket.cancelled) return;   // 取消之后后端可能照样算完，别把结果盖回页面
+      if (ticket.cancelled || App.state.importTicket !== ticket) return;   // 取消之后后端可能照样算完，别把结果盖回页面
       App.renderAnalysis(data);
     } catch (e) {
+      if (ticket.cancelled || App.state.importTicket !== ticket) return;   // 主动取消或已被新上传接管：不动新上传的遮罩
       window.UI.loading(false);
-      if (ticket.cancelled) return;   // 主动取消：不再补一条红色错误
       if (e && e.name === "AbortError") {
-        window.UI.toast("等了 90 秒还没结果，已经放弃。请确认启动窗口里没有报错；也可以把 app\\_cache\\server.log 发我看看", true);
+        window.UI.toast("等了 90 秒还没结果，已经放弃。请确认启动器正常，或查看 app\\_cache\\server.log", true);
       } else if (e && /Failed to fetch|NetworkError|network/i.test(e.message || "")) {
-        window.UI.toast("连不上本地服务——重新双击 启动分析器.vbs 再开一次", true);
+        window.UI.toast("连不上本地服务——重新双击 启动分析器.exe 再开一次", true);
       } else if (e.needsInput) {
         openBeatmapModal(e.payload || {});
       } else {
         window.UI.toast(e.message || "分析失败", true);
       }
     } finally {
-      stopWaiting();
-      App.state.busy = false;
-      App.state.stage = "";
-      App.state.activeXhr = null;
+      if (App.state.importTicket === ticket) {
+        stopWaiting();
+        App.state.busy = false;
+        App.state.stage = "";
+        App.state.activeXhr = null;
+      }
     }
   }
 
@@ -320,8 +327,8 @@
   }
 
   const PATTERN_HEX = {
-    stack: "#f472b6", cut: "#7c5cff", spam: "#22d3ee",
-    tech: "#fbbf24", ln: "#34d399", calm: "#94a3b8",
+    stack: "#ff66aa", cut: "#66ccff", spam: "#a78bfa",
+    tech: "#ffcc22", ln: "#55dd88", calm: "#948aa8",
   };
 
   // 仅看谱面页的段位：用和回放页同一套估算链（Sunny → Azusa → Roxy）。
@@ -352,7 +359,10 @@
   }
 
   function renderChartOnly(data) {
-    // 谱面模式与回放模式互斥：清掉回放状态，避免播放器/失误面板还挂着上一局
+    // 谱面模式与回放模式互斥：清掉回放与跟打状态，避免播放器/失误面板还挂着上一局
+    if (App.isPlayalongActive && App.isPlayalongActive() && App.stopPlayalong) {
+      App.stopPlayalong(false, false);
+    }
     App.closeCompare();
     App.state.data = null;
     App.state.baseData = null;
@@ -489,13 +499,16 @@
   function quickLoadingOn() {
     if (quickLoading) return;
     quickLoading = true;
-    window.UI.loading(true, "已接到回放，正在分析…");
+    showLoading("已接到回放，正在分析…", () => {
+      quickLoading = false;
+      hideLoading();
+    });
   }
 
   function quickLoadingOff() {
     if (!quickLoading) return;
     quickLoading = false;
-    window.UI.loading(false);
+    hideLoading();
   }
 
   async function pollQuickImport() {
@@ -503,8 +516,9 @@
     try {
       const res = await window.API.quickPending(quickToken, 25);
       if (!res || !res.ok) return;
-      // 服务端说"开始分析了"：立刻给反馈，哪怕结果还没出来
+      // 服务端说"开始分析了"：立刻给反馈，哪怕结果还没出来；服务端退出 busy 但没发新 token 时也要及时收掉遮罩
       if (res.busy) quickLoadingOn();
+      else if (typeof res.token !== "number" || res.token <= quickToken) quickLoadingOff();
       if (typeof res.token === "number" && res.token > quickToken) {
         quickToken = res.token;
         if (res.data) {
@@ -516,6 +530,7 @@
         quickLoadingOff();
       }
     } catch (e) {
+      quickLoadingOff();
       /* 服务没起或已经退出：歇一下再试，别把控制台刷满 */
       await new Promise((r) => setTimeout(r, 1500));
       return;
