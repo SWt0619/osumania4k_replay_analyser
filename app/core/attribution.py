@@ -26,6 +26,7 @@ from . import patterns
 from .labels import CATEGORY_COLOR, CATEGORY_LABEL
 from .match import JudgedNote, MatchResult
 from .metrics import (
+    bucketize,
     clamp,
     density_error_profile,
     mean,
@@ -64,10 +65,15 @@ class ErrorFeature:
     subdivision: float = 99.0
 
     errors_near_1_5s: int = 0
+    severe_near_1_5s: int = 0
     errors_near_4s: int = 0
+    is_tail: bool = False
+    map_gap_before: float = 0.0
     gap_before: float = 0.0
-    gap_before_ratio: float = 0.0     # gap_before / 该处的典型间隔
+    gap_before_ratio: float = 0.0     # gap_before / max(典型间隔, 谱面本身休止间隔)
     gap_after: float = 0.0
+    rate: float = 1.0
+    od_scale: float = 1.0
 
     recent_mean: float = 0.0
     recent_abs_median: float = 0.0
@@ -121,15 +127,19 @@ class Attribution:
 
 
 def _rolling_stats(notes: list[JudgedNote], k: int = 8):
+    """滚动统计仅使用单点/长条头按下误差，避免长条尾松手误差污染周围节奏判断。"""
     out_mean = [0.0] * len(notes)
     out_absmed = [0.0] * len(notes)
     out_std = [0.0] * len(notes)
-    for i in range(len(notes)):
-        seg = [n.delta for n in notes[max(0, i - k) : i] if n.delta is not None]
+    tap_deltas: list[float] = []
+    for i, note in enumerate(notes):
+        seg = tap_deltas[-k:]
         if seg:
             out_mean[i] = mean(seg)
             out_absmed[i] = median([abs(d) for d in seg])
             out_std[i] = stdev(seg)
+        if note.error_part != "tail" and note.delta is not None:
+            tap_deltas.append(note.delta)
     return out_mean, out_absmed, out_std
 
 
@@ -147,6 +157,8 @@ def _build_jack_chains(
     prev_same_col = [-1] * len(notes)
     last_in_col: dict[int, int] = {}
     for i, n in enumerate(notes):
+        if n.error_part == "tail":
+            continue
         j = last_in_col.get(n.column, -1)
         if j >= 0:
             ctx = by_obj.get(n.obj_index)
@@ -169,24 +181,25 @@ def _build_jack_chains(
     return chain_id, chain_members
 
 
-def _late_streaks(notes: list[JudgedNote], mode: str = "v1") -> list[int]:
-    """漏接之前连续偏晚（>10ms）的击打数。
-
-    从每个 miss 往回数——"被越拖越晚、最后一格没按到"这个形状只有往回看才看得见。
-    "整局本来就偏晚"的情况由 _fill_fingerprints 里的 drift 门槛排除，不在这里处理：
-    这里只回答"漏接之前连了几次偏晚"，答案是否构成能力指纹要结合整局基线判断。
-    """
+def _late_streaks(notes: list[JudgedNote], mode: str = "v1", rate: float = 1.0) -> list[int]:
+    """只认连续、逐次变晚的不同击打时刻。固定偏移、松手和同一和弦不构成加速掉拍。"""
     out = [0] * len(notes)
-    for i, n in enumerate(notes):
-        if n.judged(mode) != "miss":
+    streak = 0
+    last_t = last_d = None
+    late_floor = 10.0 * max(0.5, float(rate or 1.0))
+    for i, note in enumerate(notes):
+        if note.error_part == "tail":
             continue
-        k = i - 1
-        while k >= 0:
-            d = notes[k].delta
-            if d is None or d <= 10.0:
-                break
-            out[i] += 1
-            k -= 1
+        if note.judged(mode) == "miss":
+            if last_t is not None and last_t < note.note_time:
+                out[i] = streak
+            streak, last_d = 0, None
+        elif note.delta is None or note.delta <= late_floor:
+            streak, last_d = 0, None
+        elif note.note_time != last_t:
+            streak = streak + 1 if last_d is not None and note.delta > last_d else 1
+            last_d = note.delta
+        last_t = note.note_time
     return out
 
 
@@ -228,6 +241,8 @@ class _WindowStats:
         hi = bisect.bisect_right(self._times, center + 8000)
         pairs = []
         for x in self._notes[lo:hi]:
+            if x.error_part == "tail":
+                continue
             cx = self._by_obj.get(x.obj_index)
             if cx is not None and x.delta is not None:
                 pairs.append((cx.density_1s, abs(x.delta)))
@@ -264,6 +279,7 @@ class _FeatureContext:
     presses: list[float]
     note_times: list[float]
     flaw_times: list[float]
+    severe_times: list[float]
     recent_mean: list[float]
     recent_absmed: list[float]
     recent_std: list[float]
@@ -277,11 +293,14 @@ class _FeatureContext:
     weight_sorted: list[float]
     weight_by_index: dict[int, float]
     profile_bins: list[dict]
+    bin_edges: list[float]
     chain_id: list[int]
     chain_members: dict[int, list[int]]
     late_streak: list[int]
     window: _WindowStats
     mode: str = "v1"
+    rate: float = 1.0
+    od_scale: float = 1.0
 
     def pct(self, value: float, vals: list[float]) -> float:
         if not vals:
@@ -290,7 +309,8 @@ class _FeatureContext:
 
 
 def _build_feature_context(match: MatchResult, contexts: list[patterns.NoteContext],
-                           profile_bins: list[dict], mode: str = "v1") -> _FeatureContext:
+                           profile_bins: list[dict], mode: str = "v1",
+                           rate: float = 1.0) -> _FeatureContext:
     notes = match.notes
     by_obj = {c.index: c for c in contexts}
     # 同一个纯函数算两遍（分位排序 + 逐条赋值）会得到两份可能不同步的数，所以只算一遍
@@ -298,12 +318,21 @@ def _build_feature_context(match: MatchResult, contexts: list[patterns.NoteConte
     recent_mean, recent_absmed, recent_std = _rolling_stats(notes)
     sig_edges = patterns.signature_edges(contexts, n_bins=3) if contexts else []
     chain_id, chain_members = _build_jack_chains(notes, by_obj)
+    rate_v = max(0.5, float(rate or 1.0))
+    win_good = float((match.windows or {}).get("good") or 103.0)
+    od_scale = clamp(win_good / 103.0, 0.70, 1.35)
+    # 整局节奏基线只取按下（非 tail）误差，防止 LN 松手习惯带偏整局偏移
+    tap_deltas = [n.delta for n in notes if n.error_part != "tail" and n.delta is not None]
+    if not tap_deltas:
+        tap_deltas = [n.delta for n in notes if n.delta is not None]
+    late_floor = 10.0 * rate_v
     return _FeatureContext(
         notes=notes,
         by_obj=by_obj,
         presses=sorted(n.press_time for n in notes if n.press_time is not None),
         note_times=[n.note_time for n in notes],
         flaw_times=[n.note_time for n in notes if n.is_flaw_for(mode)],
+        severe_times=[n.note_time for n in notes if n.is_error_for(mode)],
         recent_mean=recent_mean,
         recent_absmed=recent_absmed,
         recent_std=recent_std,
@@ -311,22 +340,24 @@ def _build_feature_context(match: MatchResult, contexts: list[patterns.NoteConte
         sig_stats=_signature_stats(notes, by_obj, sig_edges, mode),
         global_rate=sum(1 for n in notes if n.is_flaw_for(mode)) / max(1, len(notes)),
         # 整局中位偏差：用来区分"整局都在偏"（节奏）和"这一带比平常更晚"（被拖垮）
-        global_bias=median([n.delta for n in notes if n.delta is not None]),
-        global_abs_median=median([abs(n.delta) for n in notes if n.delta is not None]),
+        global_bias=median(tap_deltas) if tap_deltas else 0.0,
+        global_abs_median=median([abs(d) for d in tap_deltas]) if tap_deltas else 0.0,
         # 整局有多大比例的音"明显偏晚"。用来区分"整局都晚"（节奏）和"某一段被拖垮"（能力）
         late_fraction=(
-            sum(1 for n in notes if n.delta is not None and n.delta > 10.0)
-            / max(1, sum(1 for n in notes if n.delta is not None))
+            sum(1 for d in tap_deltas if d > late_floor) / max(1, len(tap_deltas))
         ),
         density_sorted=sorted(c.density_1s for c in contexts) if contexts else [],
         weight_sorted=sorted(weight_by_index.values()),
         weight_by_index=weight_by_index,
         profile_bins=profile_bins,
+        bin_edges=[b["low"] for b in profile_bins[1:]],
         chain_id=chain_id,
         chain_members=chain_members,
-        late_streak=_late_streaks(notes, mode),
+        late_streak=_late_streaks(notes, mode, rate_v),
         window=_WindowStats(notes, [n.note_time for n in notes], by_obj),
         mode=mode,
+        rate=rate_v,
+        od_scale=od_scale,
     )
 
 
@@ -349,19 +380,37 @@ def _fill_neighborhood(f: ErrorFeature, i: int, ctx: _FeatureContext) -> None:
     notes = ctx.notes
     n = notes[i]
     t = n.note_time
+    f.is_tail = (n.error_part == "tail")
+    f.rate = ctx.rate
+    f.od_scale = ctx.od_scale
 
     f.errors_near_1_5s = bisect.bisect_right(ctx.flaw_times, t + 1500) - bisect.bisect_left(ctx.flaw_times, t - 1500) - 1
+    f.severe_near_1_5s = (
+        bisect.bisect_right(ctx.severe_times, t + 1500)
+        - bisect.bisect_left(ctx.severe_times, t - 1500)
+        - (1 if n.is_error_for(ctx.mode) else 0)
+    )
     f.errors_near_4s = bisect.bisect_right(ctx.flaw_times, t + 4000) - bisect.bisect_left(ctx.flaw_times, t - 4000) - 1
+
+    # 谱面本身距离上一个物件的间隔：休止/间奏（Break）后第一个音不该被算成"玩家停手"。
+    prev_note_idx = bisect.bisect_left(ctx.note_times, t) - 1
+    f.map_gap_before = (t - ctx.note_times[prev_note_idx]) if prev_note_idx >= 0 else 0.0
 
     idx = bisect.bisect_left(ctx.presses, t)
     prev_press = ctx.presses[idx - 1] if idx > 0 else None
     next_press = ctx.presses[idx] if idx < len(ctx.presses) else None
     has_prev = prev_press is not None
-    f.gap_before = (t - prev_press) if has_prev else 0.0
+    if f.is_tail:
+        # 长条尾判期间玩家一直按着键，不能把按住长条的时长算成「出错前手停了」
+        f.gap_before = 0.0
+        f.gap_before_ratio = 0.0
+    else:
+        f.gap_before = (t - prev_press) if has_prev else 0.0
+        typical = 1000.0 / max(1.0, f.density)
+        # 与谱面自身休止间隔取大者：谱面本来就没音的空白期不算玩家走神停手
+        expected = max(60.0, typical, f.map_gap_before)
+        f.gap_before_ratio = (f.gap_before / expected) if has_prev else 0.0
     f.gap_after = (next_press - t) if next_press is not None else 4000.0
-    typical = 1000.0 / max(1.0, f.density)
-    # 没有"上一次按键"时不认为存在空白（开局第一击不能算走神）
-    f.gap_before_ratio = (f.gap_before / max(60.0, typical)) if has_prev else 0.0
 
     f.recent_mean = ctx.recent_mean[i]
     f.recent_abs_median = ctx.recent_absmed[i]
@@ -370,9 +419,11 @@ def _fill_neighborhood(f: ErrorFeature, i: int, ctx: _FeatureContext) -> None:
     f.baseline_abs = min(f.recent_abs_median, ctx.global_abs_median) if f.recent_abs_median else ctx.global_abs_median
     f.recent_stdev = ctx.recent_std[i]
 
-    seg = [x.delta for x in notes[max(0, i - 8) : i] if x.delta is not None]
-    if seg and n.delta is not None:
-        f.recent_sign_consistency = sum(1 for d in seg if (d < 0) == (n.delta < 0)) / len(seg)
+    if not f.is_tail:
+        seg = [x.delta for x in notes[max(0, i - 10) : i]
+               if x.error_part != "tail" and x.delta is not None][-8:]
+        if seg and n.delta is not None:
+            f.recent_sign_consistency = sum(1 for d in seg if (d < 0) == (n.delta < 0)) / len(seg)
 
     lo = bisect.bisect_left(ctx.note_times, t - 4000)
     hi = bisect.bisect_right(ctx.note_times, t + 4000)
@@ -383,17 +434,17 @@ def _fill_neighborhood(f: ErrorFeature, i: int, ctx: _FeatureContext) -> None:
         # 正常谱面 4 秒内只有几十个物件，永远走不到这个分支；真走到就等距抽样，
         # 保住"这一片大概什么水平"，代价是精度。
         win = notes[lo:hi:(hi - lo) // PASSAGE_WINDOW_CAP + 1]
-    wd = [x.delta for x in win if x.delta is not None]
+    wd = [x.delta for x in win if x.error_part != "tail" and x.delta is not None]
     if wd:
         f.passage_bias = median(wd)
         f.passage_ur = stdev(wd) * 10
     if win:
         f.passage_error_rate = sum(1 for x in win if x.is_flaw_for(ctx.mode)) / len(win)
 
-    for b in ctx.profile_bins:
-        if b["low"] <= f.density <= b["high"]:
-            f.density_bin_err = b["errorRate"]
-            break
+    if ctx.profile_bins:
+        # 与 density_error_profile 共用右侧分档。空档已被移除，以保留档的下界作切点。
+        idx = bucketize(f.density, ctx.bin_edges)
+        f.density_bin_err = ctx.profile_bins[idx]["errorRate"]
 
     if f.ctx is not None:
         key = patterns.signature(f.ctx, ctx.sig_edges)
@@ -412,43 +463,34 @@ def _fill_neighborhood(f: ErrorFeature, i: int, ctx: _FeatureContext) -> None:
 def _fill_fingerprints(f: ErrorFeature, i: int, ctx: _FeatureContext) -> None:
     """两个"能力崩盘"的直接指纹（用户要求这两种表现优先判能力）。"""
     # 指纹 1：同列连打链「后半程才崩」
-    # 链 >=3、这条不是链头、本身爆 200 或漏，且链里排在它前面的音全部干净（severity 0）。
-    # 前面都打得到、打到最后跟不上 —— 手指耐力不足的直接证据。
+    # ≥4 连、链头前两击打干净，从第 3 击起无论爆 200 / 100 / 50 还是漏接都算连打耐力崩盘
+    # （以前只认 good/miss 漏掉了 100/50，且连续崩时只命中第一下）。
     members = ctx.chain_members.get(ctx.chain_id[i], [i])
     run_len = len(members)
     run_pos = members.index(i)
-    # ≥4 连、且至少第 3 个才崩：3 连里"前面只有 1 个干净音"不构成"耐力跟不上"，
-    # 那更可能只是这一下没打准（实测 3 连会在整局偏早的回放里被大量误触发）
-    if run_len >= 4 and run_pos >= 2 and f.note.judged(f.mode) in ("good", "miss"):
-        head = members[:run_pos]
+    if (not f.is_tail and run_len >= 4 and run_pos >= 2
+            and f.note.severity_for(f.mode) >= 1):
+        head = members[:2]
         if all(ctx.notes[j].severity_for(f.mode) == 0 for j in head):
             f.jack_run_len = run_len
             f.jack_run_pos = run_pos
             f.jack_collapse = True
 
     # 指纹 2：连续偏晚之后漏接
-    # 手已经被越拖越晚、最后一格直接没按到。这是跟不上的表现，
-    # 而不是"偏了一个固定值"的节奏问题（固定偏移不会以漏接收尾）。
-    #
-    # 关键限定：必须是**这一带比整局更晚**，且是逐次变晚（见 _late_streaks）。
-    # 整局均匀偏晚 70ms 的人，每个漏接前面都"连续偏晚"——那是节奏的形状，
-    # 不是能力上限的形状。没有这个限定，系统性偏移反而会被判成能力。
     f.late_streak = ctx.late_streak[i]
-    # 什么算"整局都偏晚"：既要有足够多的音偏晚（≥50%），偏移本身也要够大（≥25ms）。
-    # 两个条件缺一不可 —— 小样本里"4 个音里 3 个偏 15ms"不是整局偏晚，
-    # 而真正系统性偏 50ms 的局里，每个漏接前面都"连续偏晚"，那是节奏的形状。
-    global_late = ctx.late_fraction >= 0.5 and abs(ctx.global_bias) >= 25.0
-    f.late_collapse = f.late_streak >= 3 and not global_late
+    global_late = ctx.late_fraction >= 0.5 and abs(ctx.global_bias) >= 25.0 * ctx.rate
+    f.late_collapse = (not f.is_tail and f.late_streak >= 3 and not global_late
+                       and f.recent_mean > ctx.global_bias)
 
 
 def build_features(
     match: MatchResult, contexts: list[patterns.NoteContext],
-    profile_bins: list[dict] | None = None, mode: str = "v1"
+    profile_bins: list[dict] | None = None, mode: str = "v1", rate: float = 1.0
 ) -> list[ErrorFeature]:
     """给每个"有瑕疵"的击打算一组可解释的特征（完美击打不需要归因，直接跳过）。"""
     if not match.notes:
         return []
-    ctx = _build_feature_context(match, contexts, profile_bins or [], mode)
+    ctx = _build_feature_context(match, contexts, profile_bins or [], mode, rate=rate)
 
     feats: list[ErrorFeature] = []
     for i, n in enumerate(ctx.notes):
@@ -508,13 +550,13 @@ def _ability_density_terms(f: ErrorFeature, profile: dict, reasons: list[str]) -
     # 的召回从 0.8 掉到 0.42 就是这个原因）。用**最轻松那一档**的失误率当基线：
     # 它代表"这个人打得顺的时候有多准"，墙是相对它立起来的。
     floor_rate = _calm_rate(profile)
-    base_rate = max(0.004, floor_rate)
+    # 提高底噪门槛（0.4% → 1.5%）并要求绝对涨幅 ≥ 2.5 个百分点：
+    # 否则 99.8% 高手局里 0.0% vs 1.0% 会被放大成 2.5 倍假能力墙。
+    base_rate = max(0.015, floor_rate)
     bin_lift = f.density_bin_err / base_rate
-    excess = f.density_bin_err - base_rate
-    bin_abs = clamp((excess - P_BIN_EXCESS) / 0.30, 0.0, 1.0)
-    # 相对倍数才是主判据：能力墙的形状是"高密度档的失误率明显高于其它档"，
-    # 不管整局是 3% 还是 40% 的失误都成立。1.4 倍起步、2.6 倍封顶。
-    bin_rel = clamp((bin_lift - 1.4) / 1.2, 0.0, 1.0)
+    bin_excess = f.density_bin_err - floor_rate
+    bin_abs = clamp((bin_excess - P_BIN_EXCESS) / 0.30, 0.0, 1.0)
+    bin_rel = clamp((bin_lift - 1.5) / 1.3, 0.0, 1.0) if bin_excess >= 0.025 else 0.0
     bin_err = max(bin_abs, bin_rel)
     # 但"这一档失误率高"也可能是**几秒走神**造成的：走神窗口会把它覆盖的那些
     # 密度档一起抬高，制造出一个假的能力墙。区分点是时间局部性 ——
@@ -523,8 +565,9 @@ def _ability_density_terms(f: ErrorFeature, profile: dict, reasons: list[str]) -
     spike = clamp((f.passage_error_rate - 2.0 * global_flaw) / max(0.05, global_flaw), 0.0, 1.0)
     structural = 1.0 - 0.6 * spike
     s += 0.22 * bin_err * structural
-    if bin_lift >= 2.0:
-        reasons.append("由于谱面密度较大导致的失误")
+    if bin_lift >= 2.0 and bin_excess >= 0.03:
+        reasons.append("这一密度档失误率 %.1f%%，明显高于轻松段（%.1f%%）" % (
+            f.density_bin_err * 100, floor_rate * 100))
     return s, structural, bin_err
 
 
@@ -532,14 +575,12 @@ def _ability_pattern_terms(f: ErrorFeature, profile: dict, reasons: list[str]) -
     """相对分位、同类片段、键型要求、全谱趋势、误差随密度上升，这五项都不需要 structural。"""
     s = 0.0
 
-    # 3) 相对分位（只在"整体没崩、且这一处确实顶到自己的水位"时有意义）。
-    #    单看分位是危险的：任何一张图上总有 45% 的音处在"相对更难"的位置，
-    #    无条件加分等于给每条失误都发一份能力分。所以用 ceiling 做门：
-    #    没接近自己的稳定上限时，这两项只保留三成。
+    # 3) 相对分位（只在"本图确实出现掉准分界，且这一处顶到分界附近"时满额计分）。
+    #    以前 ceiling <= 0 时把 at_ceiling 判成 True，导致 99.8% 零瓶颈局里所有高密度段白拿满分。
     ceiling = float(profile.get("ceiling", 0.0) or 0.0)
     dens = clamp((f.density_pct - 0.55) / 0.45, 0.0, 1.0)
     diff = clamp((f.difficulty_pct - 0.55) / 0.45, 0.0, 1.0)
-    at_ceiling = ceiling <= 0 or f.density >= ceiling * 0.85
+    at_ceiling = ceiling > 0 and f.density >= ceiling * 0.85
     s += (0.14 * dens + 0.10 * diff) * (1.0 if at_ceiling else P_REL_ATTEN)
     if f.density_pct >= 0.85 and at_ceiling:
         reasons.append("密度处在全谱 %d%% 分位" % round(f.density_pct * 100))
@@ -594,10 +635,12 @@ def _ability_collapse_terms(f: ErrorFeature, reasons: list[str]) -> float:
     #    说明手上限就在这条链附近——这跟"偏了一个固定值"的节奏问题是两回事。
     if f.jack_collapse:
         s += 0.28
+        j_word = {"miss": "漏了", "meh": "爆了 50", "ok": "爆了 100", "good": "爆了 200"}.get(
+            f.note.judged(f.mode), "掉准了"
+        )
         reasons.append(
-            "纵连（%d 连）打到最后才崩：前面 %d 个都打干净了，这一下直接%s，"
-            "是手指耐力跟不上这条链，不是拍子没对齐"
-            % (f.jack_run_len, f.jack_run_pos, "漏了" if f.note.judged(f.mode) == "miss" else "爆了 200")
+            "纵连（%d 连）后半程崩盘：第 %d 击直接%s，是手指爆发/耐力跟不上这条链"
+            % (f.jack_run_len, f.jack_run_pos + 1, j_word)
         )
 
     # 9) 连续偏晚之后漏接（用户指定优先判能力）
@@ -605,7 +648,7 @@ def _ability_collapse_terms(f: ErrorFeature, reasons: list[str]) -> float:
     if f.late_collapse:
         s += 0.26
         reasons.append(
-            "漏接之前连续 %d 次击打都偏晚（>10ms），手已经被拖出节奏、最后一格没按到，属于速度上限" % f.late_streak
+            "漏接前连续 %d 次击打逐次变晚（均超过 10ms），可能已接近本段速度上限" % f.late_streak
         )
     return s
 
@@ -626,22 +669,32 @@ def _score_ability(f: ErrorFeature, profile: dict) -> tuple[float, list[str]]:
         s += 0.08 * structural
         reasons.append("前后 4 秒内错了 %d 个，是一整段跟不上" % (f.errors_near_4s + 1))
 
-    # 7b) 1.5 秒内连着错、而且中间手没停过：这一段整体跟不上。
-    #     成串不是"断片"的形状——手一直在动却一直在错，是密度/速度越过了上限。
-    #     （如果错之前手停过，那是分神/被打断，归分神类。）
-    if f.errors_near_1_5s >= 2 and not (f.gap_before_ratio >= 2.5 and f.gap_before >= 900):
-        s += 0.30
-        reasons.append("1.5 秒内连着错了 %d 个（中间手没停），是这一段整体跟不上" % (f.errors_near_1_5s + 1))
+    # 7b) 1.5 秒内连着错、而且中间手没停过：需要难度/严重度门控，不能无条件砸 +0.30。
+    #     低密度段手滑串出 3 个 200、或高准度局里轻微偏拍，不该直接判成"超出能力范围"。
+    ceiling = float(profile.get("ceiling", 0.0) or 0.0)
+    at_ceiling = ceiling > 0 and f.density >= ceiling * 0.85
+    hard_spot = at_ceiling or f.density_pct >= 0.60 or f.difficulty_pct >= 0.60
+    uniform_shift = (abs(f.recent_mean) >= 20.0 * f.rate and f.recent_sign_consistency >= 0.85)
+    paused = (f.gap_before_ratio >= 2.5 and f.gap_before >= 900)
+    if f.errors_near_1_5s >= 2 and not paused and not uniform_shift and (hard_spot or f.severe_near_1_5s >= 1):
+        flaw_rate = float(profile.get("flaw_rate", 0.0) or 0.0)
+        mild_clean = (flaw_rate < 0.02 and f.note.severity_for(f.mode) == 1 and f.severe_near_1_5s == 0)
+        burst_gain = 0.12 + 0.06 * min(1.0, f.severe_near_1_5s / 2.0) + 0.06 * max(f.density_pct, f.difficulty_pct)
+        if mild_clean:
+            burst_gain *= 0.45
+        s += burst_gain
+        if burst_gain >= 0.14:
+            reasons.append("1.5 秒内连着错了 %d 个（中间手没停），这一段衔接压力较大" % (f.errors_near_1_5s + 1))
 
-    if f.recent_abs_median > 16:
-        s += 0.06 * clamp((f.recent_abs_median - 16) / 30.0, 0.0, 1.0)
+    eff_abs_med = f.recent_abs_median / max(0.5, f.rate)
+    if eff_abs_med > 16 * f.od_scale:
+        s += 0.06 * clamp((eff_abs_med - 16 * f.od_scale) / (30.0 * f.od_scale), 0.0, 1.0)
 
-    # 7c) 耐力不足：同一类键型连续 6 段之后，失误明显高于前面那 6 段（见 _stamina_profile）。
-    #     分数照给（让这一段里的失误仍然算"能力问题"），提示则按冷却时间间隔出现：
-    #     整段每条都挂会刷屏，只挂第一条又在持续下滑时说一句就没了。
+    # 7c) 耐力不足：仅在真正触发耐力下降的区间 [lateFrom, toTime] 且同键型段内加分，
+    #     不能因为前中段出现过一次耐力下降，就把整首歌剩下的失误全记到耐力头上。
     st = profile.get("stamina") or {}
-    late_from = st.get("lateFrom")
-    if st.get("drop") and late_from is not None and f.note.note_time >= late_from:
+    coarse = f.ctx.coarse if f.ctx is not None else ""
+    if _in_stamina_window(st, f.note.note_time, coarse):
         s += 0.18
         if is_stamina_hint(st, f.note.obj_index):
             reasons.insert(0, STAMINA_HINT)
@@ -650,26 +703,37 @@ def _score_ability(f: ErrorFeature, profile: dict) -> tuple[float, list[str]]:
     return clamp(s, 0.0, 1.0), reasons
 
 
+def _is_complex_subdivision(sub: float) -> bool:
+    """是否为非二等分复杂细分（如三连音 1/3、1/6、1/12 等）。"""
+    if sub <= 0.04 or sub > 0.60:
+        return False
+    inv = 1.0 / sub
+    nearest = round(inv)
+    return nearest >= 3 and nearest % 3 == 0 and abs(inv - nearest) <= 0.15
+
+
 def _score_rhythm(f: ErrorFeature, profile: dict) -> tuple[float, list[str]]:
     reasons: list[str] = []
     s = 0.0
 
+    # 按真实感知时间（除以 rate）与 OD 窗口尺度做归一化
+    norm = max(0.5, f.rate) * f.od_scale
+
     # 越难的地方，"整体偏晚"越可能是跟不上（能力），而不是拍子没对齐。
-    # 但只按难度打折会把"整局都偏 90ms"这种真节奏问题也压下去，
-    # 所以还要求"失误确实集中在这一档"（bin_lift 高）才打折：
-    # 整局均匀偏移 → bin_lift ≈ 1 → 不打折；某一档特别容易错 → 才把偏移判给能力。
     hard = clamp((f.difficulty_pct - 0.45) / 0.55, 0.0, 1.0)
-    base_rate = max(0.004, float(profile.get("flaw_rate", 0.0) or 0.0))
+    base_rate = max(0.015, float(profile.get("flaw_rate", 0.0) or 0.0))
     bin_lift = f.density_bin_err / base_rate
     conc = clamp((bin_lift - 1.2) / 1.8, 0.0, 1.0)
     bias_gate = 1.0 - 0.55 * hard * conc
 
-    bias = max(abs(f.passage_bias), abs(f.recent_mean) * 0.8)
+    eff_passage_bias = f.passage_bias / norm
+    eff_recent_mean = f.recent_mean / norm
+    bias = max(abs(eff_passage_bias), abs(eff_recent_mean) * 0.8)
     s += 0.26 * clamp(bias / 26.0, 0.0, 1.0) * bias_gate
-    if abs(f.passage_bias) >= 10:
+    if abs(eff_passage_bias) >= 10:
         reasons.append("这一带击打整体%s约 %.0fms" % ("偏晚" if f.passage_bias > 0 else "偏早", abs(f.passage_bias)))
 
-    magnitude_gate = clamp(abs(f.recent_mean) / 12.0, 0.0, 1.0)
+    magnitude_gate = clamp(abs(eff_recent_mean) / 12.0, 0.0, 1.0)
     cons = clamp((f.recent_sign_consistency - 0.62) / 0.38, 0.0, 1.0) * magnitude_gate
     s += 0.20 * cons * (1.0 - 0.35 * hard)
     if cons >= 0.7:
@@ -678,70 +742,70 @@ def _score_rhythm(f: ErrorFeature, profile: dict) -> tuple[float, list[str]]:
             round(f.recent_sign_consistency * 100),
             abs(f.recent_mean)))
 
-    # 方差不大但均值偏移大 —— "拍子对不上"而不是"手抖"
-    if f.recent_stdev > 0 and f.recent_abs_median > 0:
-        ratio = clamp(f.recent_abs_median / max(4.0, f.recent_stdev), 0.0, 1.4) / 1.4
+    # 用「带符号均值的绝对值 / 标准差」测系统偏移信噪比，
+    # 以前用 abs_median / stdev 会把 +20/-20/+20/-20 的纯手抖误判成节奏偏移。
+    if f.recent_stdev > 0 and abs(f.recent_mean) > 0:
+        ratio = clamp(abs(f.recent_mean) / max(4.0, f.recent_stdev), 0.0, 1.4) / 1.4
         s += 0.16 * ratio
 
-    if f.ctx is not None and f.subdivision <= 0.26:
+    # 复杂/技术节奏段（tech 块或三连音等非二等分细分）出现定向偏移时补分，
+    # 不再把普通高速 1/16 连打一律算成节奏加分。
+    is_complex = (f.ctx is not None and (
+        f.ctx.coarse == "tech" or _is_complex_subdivision(f.subdivision)
+    ))
+    if is_complex:
         s += 0.12 * max(magnitude_gate, clamp(bias / 26.0, 0.0, 1.0))
         if magnitude_gate >= 0.5:
-            reasons.append("%s，试试再控一下速度" % ("打晚了" if f.recent_mean > 0 else "打早了"))
+            reasons.append("复杂节奏段%s，留意拍点切换" % ("打晚了" if f.recent_mean > 0 else "打早了"))
 
-    # 全局偏移是「整局」层面的证据，它同时出现在每一个失误上，
-    # 权重给高了会变成"只要整局有点偏，所有失误都算节奏"。
-    glob = abs(profile.get("global_bias", 0.0))
+    # 全局偏移是「整局」层面的证据，权重受控
+    glob = abs(profile.get("global_bias", 0.0)) / norm
     if glob >= 8:
         s += 0.08 * clamp(glob / 30.0, 0.0, 1.0)
-        reasons.append("整局平均%s %.0fms" % ("偏晚" if profile.get("global_bias", 0) > 0 else "偏早", glob))
+        reasons.append("整局平均%s %.0fms" % ("偏晚" if profile.get("global_bias", 0) > 0 else "偏早", abs(profile.get("global_bias", 0.0))))
 
-    # 失误是"散步"而不是"成簇" —— 支持节奏类而不是分神类。
-    # 但这只是"背景"，不是这一击的证据：无条件加分会让每条失误都白拿 0.06，
-    # 所以并进门控里（成簇时节奏本来就该让位给分神）。
     if not profile.get("runs", {}).get("clustered"):
         s += P_RHYTHM_BG
+
+    if f.is_tail:
+        # 长条尾松手偏差与单点按下偏移不是同一套机制，降权避免错挂单点节奏
+        s *= 0.35
 
     return clamp(s, 0.0, 1.0), reasons
 
 
-def _distraction_signature(f: ErrorFeature) -> tuple[bool, bool, float]:
-    """分神的两条"形状"签名：手停下过、偏一下又立刻回正。
+def _distraction_signature(f: ErrorFeature) -> tuple[bool, bool, bool, float]:
+    """分神的三条"形状"签名：手停下过、偏一下又立刻回正、简单位置孤立漏接后立刻恢复。
 
-    返回（停顿, 断片, 断片幅度）。跳过判定本身不算签名 —— 那是能力问题的形状，
-    两者要分开，否则"跟不上"会被写成"走神"，给出的建议方向完全相反。
+    返回（停顿, 断片, 孤立简单漏接, 断片幅度）。
     """
-    paused = f.gap_before_ratio >= 2.5 and f.gap_before >= 900
+    paused = (not f.is_tail) and f.gap_before_ratio >= 2.5 and f.gap_before >= 900
     jump = 0.0
+    norm = max(0.5, f.rate) * f.od_scale
     if f.note.delta is not None and f.baseline_abs > 0:
-        jump = abs(abs(f.note.delta) - f.baseline_abs)
+        jump = abs(abs(f.note.delta) - f.baseline_abs) / norm
     broke = jump >= 40.0 and f.recovery >= 0.7
-    return paused, broke, jump
+    easy_miss = (
+        (not f.is_tail)
+        and f.note.judged(f.mode) == "miss"
+        and f.density_pct <= 0.40
+        and f.difficulty_pct <= 0.40
+        and f.errors_near_1_5s == 0
+        and f.recovery >= 0.85
+        and not f.jack_collapse
+        and not f.late_collapse
+    )
+    return paused, broke, easy_miss, jump
 
 
 def _score_distraction(f: ErrorFeature, profile: dict) -> tuple[float, list[str]]:
-    """分神：要有"注意力断了一下"的**形状**，而不是"这一击打得不好"。
-
-    三类里最容易误判的就是它：失误之后恢复得好、附近有离群误差、这一段不难——
-    这几条在**任何人**的失误上都成立（高准确率的局里尤其明显，因为剩下的失误本来就
-    稀疏）。所以先判有没有签名，再谈打分：
-
-      * 停顿：出错前手停了明显久于该处的正常间隔
-      * 断片：这一击突然偏很远，紧接着又恢复正常
-    三者全无时，分数整体打折（0.45），避免"什么都像分神"。
-
-    注意「成串出错」不在签名之列：手一直在动却连着错，是跟不上这一段（能力），
-    不是注意力断了。签名只剩「停过手」和「偏一下又回正」两种。
-    """
+    """分神：要有"注意力断了一下"的**形状**，而不是"这一击打得不好"。"""
     reasons: list[str] = []
     s = 0.0
 
     burst_n = f.errors_near_1_5s
-    paused, broke, jump = _distraction_signature(f)
-    # 注意：「1.5 秒内连着错几个」**不是**分神的证据。
-    # 手一直在动却连着错，说明这一段跟不上（能力）；真正的分神要看"手停过"——
-    # 停顿之后再错，或者突然偏很远然后立刻回正。把成串的错判成分神，
-    # 等于把"能力不足"说成"走神"，两者的建议方向完全相反。
-    has_signature = paused or broke
+    paused, broke, easy_miss, jump = _distraction_signature(f)
+    has_signature = paused or broke or easy_miss
 
     # 停顿 + 成串：这才是"注意力断了一下"的完整形状
     if paused:
@@ -749,6 +813,10 @@ def _score_distraction(f: ErrorFeature, profile: dict) -> tuple[float, list[str]
         s += 0.12 * clamp(burst_n / 3.0, 0.0, 1.0)
         reasons.append("出错前手停了 %.1f 秒（这里本来只隔 %.0fms 一个音）" % (
             f.gap_before / 1000.0, 1000.0 / max(1.0, f.density)))
+
+    if easy_miss:
+        s += 0.26
+        reasons.append("简单位置孤立漏接，之后立刻恢复正常")
 
     # 不难的地方却错了，而且同类片段平时不出错 —— 只有在有签名时才算证据
     if f.density_pct <= 0.5 and f.difficulty_pct <= 0.5:
@@ -803,11 +871,13 @@ def _score_slip(f: ErrorFeature, profile: dict) -> tuple[float, list[str]]:
     ceiling = float(profile.get("ceiling", 0.0) or 0.0)
     calm_density = ceiling <= 0 or f.density < ceiling * 0.85
 
+    norm = max(0.5, f.rate) * f.od_scale
+    flaw_rate = float(profile.get("flaw_rate", 0.0) or 0.0)
     s = P_SLIP_PRIOR
     # 孤立：1.5 秒内没有同伴（有同伴就更像某一类系统性问题）
     s += 0.18 * (1.0 - clamp(f.errors_near_1_5s / 2.0, 0.0, 1.0))
-    # 幅度：偏得越小越像"手抖一下"；偏 80ms 以上基本不是随机的
-    mag = abs(f.note.delta) if f.note.delta is not None else 60.0
+    # 幅度：偏得越小越像"手抖一下"；按真实感知时间与 OD 缩放
+    mag = (abs(f.note.delta) / norm) if f.note.delta is not None else 60.0
     s += 0.16 * (1.0 - clamp(mag / 80.0, 0.0, 1.0))
     # 不在自己的水位上
     if calm_density:
@@ -817,11 +887,16 @@ def _score_slip(f: ErrorFeature, profile: dict) -> tuple[float, list[str]]:
         s += 0.08
     # 这一带整体是稳的
     s += 0.10 * (1.0 - clamp(f.passage_error_rate / 0.15, 0.0, 1.0))
+    # 轻微 200 且全曲极干净时额外保留偶发先验，避免高手局把几颗 200 硬塞进能力墙
+    if flaw_rate < 0.02 and f.note.severity_for(f.mode) == 1 and f.severe_near_1_5s == 0:
+        s += 0.08
 
     # 扣减：另外三类的签名出现时，随机失手让位
-    if f.errors_near_1_5s >= 2 or (f.gap_before_ratio >= 2.5 and f.gap_before >= 900):
+    paused = (not f.is_tail) and f.gap_before_ratio >= 2.5 and f.gap_before >= 900
+    severe_burst = f.errors_near_1_5s >= 2 and (f.severe_near_1_5s >= 1 or flaw_rate >= 0.02)
+    if severe_burst or paused:
         s -= 0.20
-    if abs(f.recent_mean) >= 12.0 and f.recent_sign_consistency >= 0.70:
+    if abs(f.recent_mean) / norm >= 12.0 and f.recent_sign_consistency >= 0.70:
         s -= 0.18
     if not calm_density and f.density_bin_err >= 0.12:
         s -= 0.15
@@ -1023,7 +1098,12 @@ def _stamina_profile(
     if not notes or not segments:
         return empty
 
-    by_index = {n.obj_index: n for n in notes}
+    by_index = {}
+    for n in notes:
+        # 耐力按谱面分块计物件，取同一长条中较差的单位，避免尾判覆盖头漏。
+        prev = by_index.get(n.obj_index)
+        if prev is None or n.severity_for(mode) > prev.severity_for(mode):
+            by_index[n.obj_index] = n
     cands: list[dict] = []
     for run in _same_category_runs(segments):
         cand = _stamina_candidate(run, by_index, density_of, mode)
@@ -1034,6 +1114,14 @@ def _stamina_profile(
         return empty
     best = max(cands, key=lambda c: c["z"])
     # 其他成立的长段按时间排，报告里要把它们全列出来（只写主证据会漏掉别处）
+    best["windows"] = [
+        {
+            "lateFrom": c["lateFrom"],
+            "toTime": c["toTime"],
+            "category": c["category"],
+        }
+        for c in sorted(cands, key=lambda c: c["fromTime"])
+    ]
     best["others"] = [
         {
             "fromTime": c["fromTime"],
@@ -1086,17 +1174,19 @@ def build_profile(match: MatchResult, contexts: list[patterns.NoteContext],
     segments = _segments_from_blocks(blocks) if blocks else _segments_from_contexts(contexts)
     stamina = _stamina_profile(notes, segments, {c.index: c.density_1s for c in contexts}, mode)
 
-    # 稳定上限：失误率第一次明显超过基线的那一档的下边界
+    # 本图掉准分界：只有在真正出现失误率跃升的密度档时才设值；
+    # 整局都很稳、没有任何一档掉准时给 0（表示"本图未触及瓶颈"），不再强行填最高桶上界。
     ceiling = 0.0
     usable = [b for b in prof if b.count >= 10]
     if len(usable) >= 3:
         base = usable[0].error_rate
         for i, b in enumerate(usable):
-            if i > 0 and b.error_rate > max(0.12, base * 2.5):
+            if (i > 0
+                    and b.errors >= 4
+                    and b.error_rate > max(0.08, base * 2.5)
+                    and (b.error_rate - base) >= 0.03):
                 ceiling = usable[i - 1].high
                 break
-        else:
-            ceiling = usable[-1].high
 
     return {
         "ceiling": ceiling,
@@ -1126,7 +1216,8 @@ def _decide(f: ErrorFeature, profile: dict) -> Attribution:
     # 偏移造成的。节奏分已经很高（>=0.6）时说明整局方向一致，那才是主因，
     # 这时只抬能力、不压节奏——否则 0.85 的节奏证据会被腰斩成 0.42。
     if f.jack_collapse or f.late_collapse:
-        b_s *= 0.5
+        if b_s < 0.6:
+            b_s *= 0.5
         c_s *= 0.5
         d_s *= 0.3
         a_s = max(a_s, 0.45)
@@ -1163,6 +1254,35 @@ def _decide(f: ErrorFeature, profile: dict) -> Attribution:
     )
 
 
+def _in_stamina_window(stamina: dict | None, t: float, coarse: str = "") -> bool:
+    """判断时刻 t（及所属键型大类）是否落在某个已成立的耐力下降区间内。"""
+    st = stamina or {}
+    if not st.get("drop"):
+        return False
+    windows = st.get("windows")
+    if windows:
+        for w in windows:
+            lo = w.get("lateFrom")
+            hi = w.get("toTime")
+            if lo is None or t < lo:
+                continue
+            if hi is not None and t > hi:
+                continue
+            w_cat = w.get("category") or ""
+            if w_cat and coarse and coarse != w_cat:
+                continue
+            return True
+        return False
+    # 兼容直接构造局部 stamina 字典的单元测试（只提供 drop + lateFrom）
+    lo = st.get("lateFrom")
+    if lo is None or t < lo:
+        return False
+    hi = st.get("toTime")
+    if hi is not None and t > hi:
+        return False
+    return True
+
+
 def is_stamina_hint(stamina: dict | None, obj_index: int) -> bool:
     """这一条失误该不该带耐力提示（判断见 _mark_stamina_hints）。"""
     return obj_index in ((stamina or {}).get("hintIndexes") or ())
@@ -1173,7 +1293,7 @@ def _mark_stamina_hints(profile: dict, feats: list) -> None:
 
     只在第一条上挂一次的话，后段继续掉也看不出来；每条都挂又会一屏刷十几次。
     折中成"同一句提示 15 秒内不重复"：第一条一定出现，之后每过 15 秒再提醒一次，
-    中间那些失误照常按能力判，理由回到密度/键型上。
+    且严格限定在耐力下降区间内。
     """
     st = profile.get("stamina") or {}
     late = st.get("lateFrom")
@@ -1183,7 +1303,9 @@ def _mark_stamina_hints(profile: dict, feats: list) -> None:
     last: float | None = None
     for f in feats:                      # feats 按物件时间升序
         t = f.note.note_time
-        if t < late:
+        ctx = getattr(f, "ctx", None)
+        coarse = getattr(ctx, "coarse", "") if ctx is not None else ""
+        if not _in_stamina_window(st, t, coarse):
             continue
         if last is None or t - last >= STAMINA_HINT_COOLDOWN_MS:
             picked.append(f.note.obj_index)
@@ -1192,9 +1314,10 @@ def _mark_stamina_hints(profile: dict, feats: list) -> None:
 
 
 def classify_all(match: MatchResult, contexts: list[patterns.NoteContext],
-                 blocks: list | None = None, mode: str = "v1") -> tuple[list[Attribution], dict]:
+                 blocks: list | None = None, mode: str = "v1", rate: float = 1.0) -> tuple[list[Attribution], dict]:
     profile = build_profile(match, contexts, blocks, mode)
-    feats = build_features(match, contexts, profile.get("density_profile", []), mode)
+    profile["global_ur"] /= rate or 1.0
+    feats = build_features(match, contexts, profile.get("density_profile", []), mode, rate=rate)
     _mark_stamina_hints(profile, feats)
     out = [_decide(f, profile) for f in feats]
     return out, summarize(out, profile)
