@@ -43,20 +43,35 @@ static class Stopper
         string ownServer = (ownDir + sep + "app" + sep + "server.py").ToLowerInvariant();
         string ownServerAlt = ownServer.Replace("\\", "/");
 
-        int pidFromFile = 0;
+        HashSet<int> pidsFromFiles = new HashSet<int>();
         try
         {
-            // 源码形态缓存在 app\_cache，打包 exe 形态在 exe 旁边的 _cache，两处都看
-            string[] pidPaths = new string[]
+            // 源码形态在 app\_cache，便携版在 _cache；目录只读或压缩包直跑时会回退到
+            // %LOCALAPPDATA%\osumania_replay_analyser 或 %TEMP%\osumania_replay_analyser，四处都看
+            List<string> pidDirs = new List<string>
             {
                 System.IO.Path.Combine(ownDir, System.IO.Path.Combine("app", "_cache")),
                 System.IO.Path.Combine(ownDir, "_cache")
             };
-            foreach (string dir in pidPaths)
+            string localAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+            if (!string.IsNullOrEmpty(localAppData))
+            {
+                pidDirs.Add(System.IO.Path.Combine(localAppData, AppName));
+            }
+            string tempDir = System.IO.Path.GetTempPath();
+            if (!string.IsNullOrEmpty(tempDir))
+            {
+                pidDirs.Add(System.IO.Path.Combine(tempDir, AppName));
+            }
+            foreach (string dir in pidDirs)
             {
                 string pidPath = System.IO.Path.Combine(dir, "server.pid");
                 if (!System.IO.File.Exists(pidPath)) continue;
-                if (int.TryParse(System.IO.File.ReadAllText(pidPath).Trim(), out pidFromFile)) break;
+                int parsedPid;
+                if (int.TryParse(System.IO.File.ReadAllText(pidPath).Trim(), out parsedPid) && parsedPid > 0)
+                {
+                    pidsFromFiles.Add(parsedPid);
+                }
             }
         }
         catch { }
@@ -84,7 +99,7 @@ static class Stopper
                         || cmdline.IndexOf("app/server.py", StringComparison.Ordinal) >= 0);
                 if (!runsServer) continue;
 
-                bool isOurs = (pidFromFile != 0 && pid == pidFromFile)
+                bool isOurs = pidsFromFiles.Contains(pid)
                     || cmdline.IndexOf(ownServer, StringComparison.Ordinal) >= 0
                     || cmdline.IndexOf(ownServerAlt, StringComparison.Ordinal) >= 0;
                 if (!isOurs) continue;
