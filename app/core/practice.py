@@ -195,7 +195,7 @@ def _retime_objects(objs: list[dict], cut_start: float, cut_end: float,
         if is_hold and new_end - new_start < MIN_HOLD_MS:
             # 裁到几乎没有长度的长条按单点处理，保留长条会在下落时闪一下。
             # 第 6 段是 "结束时间:采样"，去掉结束时间后剩下的采样信息要留着。
-            parts[3] = str(obj["kind"] & ~128)
+            parts[3] = str((obj["kind"] & ~128) | 1)
             rest = parts[5].split(":", 1)
             parts[5] = rest[1] if len(rest) > 1 else "0:0:0:0:"
             is_hold = False
