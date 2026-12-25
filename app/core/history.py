@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -23,6 +24,7 @@ from .. import paths
 from . import config_store, dan, patterns
 
 DB_NAME = "history.db"
+ANALYSIS_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -56,6 +58,9 @@ CREATE INDEX IF NOT EXISTS idx_sessions_map ON sessions(beatmap_md5);
 # 后加的字段：老库直接 ALTER 补上，不重建表 —— 重建会丢掉所有历史。
 # 版本升级只改代码、不动 `_cache/history.db`，所以这一步在每次连接时都跑一遍（很快）。
 MIGRATIONS = (
+    ("accuracy_v2", "ALTER TABLE sessions ADD COLUMN accuracy_v2 REAL"),
+    ("judge_source", "ALTER TABLE sessions ADD COLUMN judge_source TEXT"),
+    ("analysis_version", "ALTER TABLE sessions ADD COLUMN analysis_version INTEGER"),
     ("dan_value", "ALTER TABLE sessions ADD COLUMN dan_value REAL"),
     # 面条段的独立段位：LN 专区的 B50 按它折算，和 RC 的 dan_value 互不干扰。
     # 老记录没有这一列的值，成长页会把它们标成"LN 段位待补"。
@@ -145,16 +150,22 @@ def _migrate_map_class(conn: sqlite3.Connection) -> int:
     if version >= MAP_CLASS_VERSION:
         return 0
 
-    lib = None
-    try:
-        from .library import get_library
+    rows = conn.execute("SELECT id, beatmap_md5, patterns, map_class FROM sessions").fetchall()
+    if not rows:
+        conn.execute("PRAGMA user_version = %d" % MAP_CLASS_VERSION)
+        return 0
 
-        lib = get_library()
-    except Exception:  # noqa: BLE001 - 曲库不可用也要把版本号推进去
-        lib = None
+    lib = None
+    if any(row["beatmap_md5"] for row in rows):
+        try:
+            from .library import get_library
+
+            lib = get_library()
+        except Exception:  # noqa: BLE001 - 曲库不可用也要把版本号推进去
+            lib = None
 
     fixed = 0
-    for row in conn.execute("SELECT id, beatmap_md5, patterns, map_class FROM sessions"):
+    for row in rows:
         try:
             share = json.loads(row["patterns"] or "[]")
         except (TypeError, ValueError):
@@ -327,6 +338,7 @@ def _connect(path: str | None = None) -> sqlite3.Connection:
     with _MIGRATE_LOCK:
         conn.executescript(SCHEMA)
         _migrate(conn)
+        conn.commit()
     return conn
 
 
@@ -354,7 +366,7 @@ def _played_at(payload: dict) -> str:
     raw = str((payload.get("replay") or {}).get("date") or "").strip()
     if raw:
         try:
-            return datetime.strptime(raw, "%Y-%m-%d %H:%M").isoformat(timespec="seconds")
+            return datetime.fromisoformat(raw).isoformat(timespec="seconds")
         except ValueError:
             pass
     return datetime.now().isoformat(timespec="seconds")
@@ -376,10 +388,20 @@ def record(payload: dict, path: str | None = None) -> bool:
         return False
     replay = payload.get("replay") or {}
     beatmap = payload.get("beatmap") or {}
-    summary = payload.get("summary") or {}
-
-    key = str(replay.get("replayMd5") or replay.get("fileHash") or "").strip()
-    if not key:
+    modes = payload.get("modes") or {}
+    summary = (modes.get("v1") or {}).get("summary") or payload.get("summary") or {}
+    summary2 = (modes.get("v2") or {}).get("summary") or {}
+    if (payload.get("md5Mismatch") or payload.get("truncated") or replay.get("truncated")
+            or payload.get("historySkipped")):
+        return False
+    acc_v2 = summary2.get("accuracy")
+    source = (payload.get("judge") or {}).get("source")
+    key = str(replay.get("key") or replay.get("replayMd5") or "").strip()
+    if key and len(key) in (16, 32, 40) and all(c in "0123456789abcdefABCDEF" for c in key):
+        key = key.lower()
+    if not key or key == "0" * 32:
+        key = str(replay.get("fileHash") or "").strip()
+    if not key or key == "0" * 32:
         return False
 
     # 段位与练法在写入时就算好：段位只跟谱面有关，练法只跟键型构成有关，
@@ -426,6 +448,7 @@ def record(payload: dict, path: str | None = None) -> bool:
         player or None,
         _is_me(player, owner),
         map_class,
+        acc_v2, source, ANALYSIS_VERSION if acc_v2 is not None else None,
     )
 
     try:
@@ -435,24 +458,35 @@ def record(payload: dict, path: str | None = None) -> bool:
                    (key, played_at, recorded_at, beatmap_md5, beatmap_id, beatmap_set_id,
                     artist, title, difficulty, dan, msd, rate, mods, score, accuracy, ur,
                     max_combo, counts, categories, patterns, app_version,
-                    dan_value, skill, pattern_label, player, is_me, map_class)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    dan_value, skill, pattern_label, player, is_me, map_class,
+                    accuracy_v2, judge_source, analysis_version)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 row,
             )
         return True
     except sqlite3.IntegrityError:
-        # 同一份回放再次导入：保留第一次那行，但把"分析结论"更新成这次算的。
-        # 分类规则改过好几轮（hybrid 是 1.6 才有的，map_class 以前还存过 stack/spam
-        # 这类细类），不刷新的话老行会一直沿用旧结论：hybrid 图被当成 RC 混进评估。
-        # 段位（dan_value）不在这里动 —— 那个由页面用 Roxy 回填，覆盖会把结果打回 MSD 口径。
+        # 重算只刷新可导出的事实，保留 ID、首次记录时间及前端已回填的段位。
         try:
             with _db(path) as conn:
+                existing = conn.execute("SELECT beatmap_md5 FROM sessions WHERE key = ?", (key,)).fetchone()
+                if not existing or (existing[0] and row[3] and existing[0].lower() != row[3].lower()):
+                    return False
                 conn.execute(
                     "UPDATE sessions SET map_class = ?, skill = ?, pattern_label = ?, "
                     "patterns = COALESCE(?, patterns), app_version = ? WHERE key = ?",
                     (map_class, skill, skill_basis, _json(payload.get("patternShare")),
                      str(payload.get("version") or ""), key),
                 )
+                if acc_v2 is not None:
+                    conn.execute(
+                        """UPDATE sessions SET accuracy=?, accuracy_v2=?, ur=?, max_combo=?, counts=?,
+                           categories=?, score=?, msd=COALESCE(?,msd), mods=?, rate=?,
+                           judge_source=?, analysis_version=?, played_at=COALESCE(?,played_at)
+                           WHERE key=?""",
+                        (summary.get("accuracy"), acc_v2, summary.get("ur"), summary.get("maxCombo"),
+                         _json(summary.get("counts")), _json(payload.get("categories")), replay.get("score"),
+                         msd_value, replay.get("mods"), replay.get("rate") or 1.0, source, ANALYSIS_VERSION,
+                         _played_at(payload) if replay.get("date") else None, key))
                 if player:
                     # 老版本没存玩家名，重新导入是最省事的补法
                     conn.execute(
@@ -497,7 +531,7 @@ def update_dan_value(key: str, value: float | None, path: str | None = None,
             v = float(value)
         except (TypeError, ValueError):
             return False
-        if v <= 0:
+        if not math.isfinite(v) or v == 0:
             v = None
     ln_v = None
     if ln_value is not None:
@@ -505,7 +539,7 @@ def update_dan_value(key: str, value: float | None, path: str | None = None,
             ln_v = float(ln_value)
         except (TypeError, ValueError):
             ln_v = None
-        if ln_v is not None and ln_v <= 0:
+        if ln_v is not None and (not math.isfinite(ln_v) or ln_v <= 0):
             ln_v = None
     if v is None and ln_v is None:
         return False
@@ -542,7 +576,8 @@ def _row_to_dict(row: sqlite3.Row) -> dict:
 def same_beatmap(md5: str, rate: float | None = None, limit: int = 10,
                  path: str | None = None, only_me: bool = True,
                  owner: str | None = None,
-                 exclude_key: str | None = None) -> list[dict]:
+                 exclude_key: str | None = None, before: str | None = None,
+                  strict_player: bool = False) -> list[dict]:
     """同一张谱面的历史对局，按游玩时间正序（最老的在前），给报告的走势图用。
 
     只取同一倍率的记录：1.0× 和 1.2× 的准确率放到一条线上比没有意义，
@@ -559,21 +594,26 @@ def same_beatmap(md5: str, rate: float | None = None, limit: int = 10,
         return []
     me = (configured_player() if owner is None else owner) or ""
     me = me.strip()
-    sql = ("SELECT id, played_at, accuracy, ur, max_combo, counts, rate, score, "
+    sql = ("SELECT id, COUNT(*) OVER () AS total, played_at, accuracy, ur, max_combo, counts, rate, score, "
            "pattern_label, categories FROM sessions WHERE lower(beatmap_md5) = ?")
     args: list = [key]
     if rate is not None:
         sql += " AND abs(COALESCE(rate, 1.0) - ?) < 0.001"
         args.append(float(rate))
     if only_me and me:
-        sql += " AND (player IS NULL OR TRIM(player) = '' OR LOWER(TRIM(player)) = LOWER(?))"
+        sql += (" AND LOWER(TRIM(player)) = LOWER(?)" if strict_player else
+                " AND (player IS NULL OR TRIM(player) = '' OR LOWER(TRIM(player)) = LOWER(?))")
         args.append(me)
     if exclude_key:
         # 同一份回放被再次导入时，别把自己算成「上一次」——走势图会多出一个
         # 一模一样（或者因当前口径不同而数字不同）的点。
         sql += " AND key <> ?"
         args.append(str(exclude_key).strip())
-    sql += " ORDER BY played_at DESC, id DESC LIMIT ?"
+    if before:
+        # 同一秒以回放键稳定排序，不按导入先后推断游玩先后。
+        sql += " AND (played_at < ? OR (played_at = ? AND key < ?))"
+        args.extend([before, before, exclude_key or ""])
+    sql += " ORDER BY played_at DESC, " + ("key" if before else "id") + " DESC LIMIT ?"
     args.append(max(1, int(limit)))
     try:
         with _db(path) as conn:
@@ -585,6 +625,7 @@ def same_beatmap(md5: str, rate: float | None = None, limit: int = 10,
         d = _row_to_dict(row)
         out.append({
             "at": d.get("played_at"),
+            "total": d.get("total"),
             "acc": round(float(d.get("accuracy") or 0), 2),
             "ur": round(float(d.get("ur") or 0), 1),
             "maxCombo": int(d.get("max_combo") or 0),
@@ -617,7 +658,7 @@ def backfill(path: str | None = None) -> int:
     """给老库补上 dan_value / skill。
 
     这两个字段是后加的，之前的行是 NULL。不补的话成长页会把它们当成"没有段位"
-    全部跳过，主人之前打的那些局就白存了。只补空值，已经有值的不动。
+    全部跳过。只补空值，已经有值的不动。
     """
     try:
         with _db(path) as conn:
@@ -706,7 +747,7 @@ def backfill_players(path: str | None = None) -> int:
             rep = osr.parse_osr(os.path.join(replay_dir, fn))
         except Exception:  # noqa: BLE001 - 坏文件跳过，别拖垮启动
             continue
-        md5 = (getattr(rep, "replay_md5", "") or "").strip()
+        md5 = rep.key
         player = (getattr(rep, "player", "") or "").strip()
         if md5 and player:
             mapping[md5] = player
