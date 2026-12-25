@@ -17,6 +17,8 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import tempfile
+import threading
 
 from .. import paths
 from . import osr, osu_dirs
@@ -31,6 +33,7 @@ ARCHIVE_DIR = os.path.join(paths.CACHE_DIR, "replays")
 
 # 扫目录时最多看这么多文件：真到几千份还没找到，多半是找错了，继续读下去只会卡页面。
 MAX_SCAN = 5000
+_ARCHIVE_LOCK = threading.Lock()
 
 
 def archive_path(key: str) -> str:
@@ -41,19 +44,46 @@ def archive_path(key: str) -> str:
     return os.path.join(ARCHIVE_DIR, text + ".osr")
 
 
+def _complete(path: str) -> bool:
+    try:
+        replay = osr.parse_osr(path)
+        return bool(replay.frames) and not replay.truncated
+    except (OSError, ValueError, osr.OsrError):
+        return False
+
+
 def save(key: str, src: str) -> bool:
-    """把一份回放复制进存档目录；已有同名存档就跳过。失败不抛，返回 False。"""
+    """只归档完整文件。已有完整存档保持不动，损坏或残缺文件由同一局的完整副本原子替换。"""
     dst = archive_path(key)
     if not dst or not src or not os.path.isfile(long_path(src)):
         return False
-    if os.path.isfile(long_path(dst)):
-        return True
-    try:
-        os.makedirs(ARCHIVE_DIR, exist_ok=True)
-        shutil.copyfile(long_path(src), long_path(dst))
-    except OSError:
-        return False
-    return True
+    with _ARCHIVE_LOCK:
+        if os.path.isfile(long_path(dst)) and _complete(dst):
+            return True
+        tmp = None
+        try:
+            os.makedirs(ARCHIVE_DIR, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=ARCHIVE_DIR, suffix=".tmp", delete=False) as f:
+                tmp = f.name
+                with open(long_path(src), "rb") as source:
+                    shutil.copyfileobj(source, f)
+            if not _complete(tmp):
+                return False
+            if os.path.isfile(long_path(dst)):
+                got = osr.read_replay_key(tmp)
+                if not got or got[0] != key.lower():
+                    return False
+            os.replace(tmp, long_path(dst))
+            tmp = None
+            return True
+        except OSError:
+            return False
+        finally:
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
 
 def _scan_dirs() -> list[str]:
@@ -82,7 +112,7 @@ def find(key: str) -> str | None:
     if not _KEY.match(text):
         return None
     cached = archive_path(text)
-    if cached and os.path.isfile(long_path(cached)):
+    if cached and os.path.isfile(long_path(cached)) and _complete(cached):
         return cached
 
     seen = 0
@@ -99,7 +129,7 @@ def find(key: str) -> str | None:
                 return None
             full = os.path.join(folder, name)
             got = osr.read_replay_key(full)
-            if not got or got[0] != text:
+            if not got or got[0] != text or not _complete(full):
                 continue
             save(text, full)   # 找到就地存一份，下次点不用再扫
             return full
