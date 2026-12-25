@@ -34,26 +34,23 @@
     hideJudged: false         // 已判定的音符是否立刻消失（跟打用，回放要看判定色）
   };
 
-  // 主题兜底色。键名与 CSS 变量一一对应（见 CSS_VARS），
-  // 页面给了 CSS 变量就用页面的，给不到才落到这里，保证单独打开本模块也不瞎。
+  // 主题兜底色（osu! Lazer 配色）。键名与 CSS 变量一一对应（见 CSS_VARS）
   var THEME_DEFAULTS = {
-    bg: '#12142a',
-    stroke: 'rgba(255,255,255,0.10)',
-    accent: '#7c5cff',
-    jMax: '#7ef2d0',
-    j300: '#ffd479',
-    j200: '#9fe870',
-    j100: '#8fb8ff',
-    j50: '#c9a0ff',
-    jmiss: '#ff6b8a',
-    catAbility: '#ff9f6e',
-    catRhythm: '#6ee7ff',
-    catDistraction: '#c792ff',
-    // 轨道底色。osu!mania 的谱面舞台是近乎纯黑的实色（不是渐变、也不是半透明奶白），
-    // 音符的高对比配色只有在黑底上才立得住。取 95% 而不是 100%，
-    // 是为了让两侧的留白还能透出一丝页面底色，不至于糊成一块纯黑的洞。
-    laneBg: 'rgba(0, 0, 0, 0.95)',
-    laneLine: 'rgba(255, 255, 255, 0.12)'
+    bg: '#1e1723',
+    stroke: 'rgba(255,204,230,0.11)',
+    accent: '#ff66aa',
+    jMax: '#88f2ff',
+    j300: '#ffd647',
+    j200: '#88dd44',
+    j100: '#55aaff',
+    j50: '#c077ff',
+    jmiss: '#ff4d6d',
+    catAbility: '#ff9955',
+    catRhythm: '#55ccff',
+    catDistraction: '#c888ff',
+    catSlip: '#948aa8',
+    laneBg: 'rgba(10, 8, 13, 0.96)',
+    laneLine: 'rgba(255, 255, 255, 0.13)'
   };
 
   // 主题键 -> CSS 变量名。用变量名做“事实来源”，页面改皮肤不用改 JS。
@@ -1157,9 +1154,9 @@
       for (var i = from; i < notes.length; i += 1) {
         var n = notes[i];
         if (n.t > right) break;
-        if (n.t < left) continue;
         if (n.h === null || n.h === undefined || n.rd === null || n.rd === undefined) continue;
         var relT = n.h + n.rd;
+        if (relT < left || relT > right) continue;
         var y = judgeY - (relT - now) * pxPerMs;
         if (y < -4 || y > H + 4) continue;
         var lane = n.c | 0;
@@ -1499,11 +1496,15 @@
         }
         listeners.seek = [];
         listeners.hover = [];
+        listeners.pick = [];
         notes = [];
         lanePreAbs = [];
         lanePreCnt = [];
         noteImgs = [];
         lnBodyImg = null;
+        lnTailImg = null;
+        lnBodyTex = null;
+        lnTailTex = null;
         staticLayer = null;
         staticCtx = null;
         staticDirty = true;
