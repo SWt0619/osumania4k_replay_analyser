@@ -62,32 +62,40 @@ def _load():
     global _LIB, _LIB_ERROR, _CALC
     if _LIB is not None or _LIB_ERROR:
         return _LIB
-    if sys.platform != "win32":
-        _LIB_ERROR = "MinaCalc 目前只在 Windows 上提供构建"
-        return None
-    if not os.path.isfile(DLL_PATH):
-        _LIB_ERROR = "缺少 vendor/minacalc/libminacalc.dll"
-        return None
-    try:
-        lib = ctypes.CDLL(DLL_PATH)
-        lib.create_calc.restype = ctypes.c_void_p
-        lib.destroy_calc.argtypes = [ctypes.c_void_p]
-        lib.calc_ssr.restype = _Ssr
-        # 注意签名末尾的 keycount：这个构建的 API 比 kangalioo 原版多一个参数，
-        # 漏掉它 calc 会返回全 0（不报错，很容易误判成"算出来了"）。
-        lib.calc_ssr.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-            ctypes.c_float,
-            ctypes.c_float,
-            ctypes.c_uint,
-        ]
-        _LIB = lib
-        _CALC = lib.create_calc()
-    except OSError as exc:  # 缺少 VC 运行库等
-        _LIB_ERROR = "加载 libminacalc.dll 失败：%s" % exc
-        _LIB = None
+    with _LOCK:
+        if _LIB is not None or _LIB_ERROR:
+            return _LIB
+        if sys.platform != "win32":
+            _LIB_ERROR = "MinaCalc 目前只在 Windows 上提供构建"
+            return None
+        if not os.path.isfile(DLL_PATH):
+            _LIB_ERROR = "缺少 vendor/minacalc/libminacalc.dll"
+            return None
+        try:
+            lib = ctypes.CDLL(DLL_PATH)
+            lib.create_calc.restype = ctypes.c_void_p
+            lib.destroy_calc.argtypes = [ctypes.c_void_p]
+            lib.calc_ssr.restype = _Ssr
+            # 注意签名末尾的 keycount：这个构建的 API 比 kangalioo 原版多一个参数，
+            # 漏掉它 calc 会返回全 0（不报错，很容易误判成"算出来了"）。
+            lib.calc_ssr.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_float,
+                ctypes.c_float,
+                ctypes.c_uint,
+            ]
+            calc_handle = lib.create_calc()
+            if not calc_handle:
+                _LIB_ERROR = "初始化 MinaCalc 计算器失败"
+                return None
+            _CALC = calc_handle
+            _LIB = lib
+        except OSError as exc:  # 缺少 VC 运行库等
+            _LIB_ERROR = "加载 libminacalc.dll 失败：%s" % exc
+            _LIB = None
+            _CALC = None
     return _LIB
 
 
@@ -141,7 +149,7 @@ def calc(beatmap: Beatmap, rate: float = 1.0) -> MsdResult | None:
     global _LAST_ERROR
     _LAST_ERROR = ""
     lib = _load()
-    if lib is None:
+    if lib is None or not _CALC:
         return None
     keys = int(beatmap.keys or 4)
     rows = _rows_from_beatmap(beatmap)
