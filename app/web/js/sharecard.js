@@ -4,9 +4,7 @@
  * 只能看出"这是某个工具"。这里固定版式，只留看得懂一局的几个数：曲名难度、
  * 官方评级与准确率、段位、UR、整局偏移、失误构成。
  *
- * 评级用 osu! 官方口径（按准确率）：SS 100% / S 95% / A 90% / B 80% / C 70% / D。
- * 不要用本程序的 evaluation.grade —— 那套有 A+、还会按失误结构降档，
- * 印在卡片上和游戏结算屏对不上，容易被当成"游戏给的就是这个"。
+ * 原生口径优先使用回放评级，换算口径按判定分布计算。
  */
 (function () {
   const W = 1080;
@@ -14,27 +12,27 @@
   const S = 2;                       // 2 倍超采样
   const PAD = 64;
   const INNER = W - PAD * 2;
-  const FONT = '"Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", -apple-system, "Segoe UI", system-ui, sans-serif';
-  const DIM = "#8b93b5";
-  const INK = "#e9edfb";
+  const FONT = '"Torus", "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", -apple-system, "Segoe UI", system-ui, sans-serif';
+  const DIM = "#bcaec4";
+  const INK = "#f6f1f6";
 
   const GRADE_COLOR = {
-    SS: "#ffd479",
-    S: "#7ef2d0",
-    A: "#22d3ee",
-    B: "#7c5cff",
-    C: "#ff9f6e",
-    D: "#ff6b8a",
+    SSH: "#e2edf9", SH: "#e2edf9", F: "#ff5566", SS: "#ffcc22",
+    S: "#ffcc22",
+    A: "#66dd55",
+    B: "#55aaff",
+    C: "#cc66ff",
+    D: "#ff5566",
   };
   // 环按评级填：SS / S 满圈，往下递减。和页面上那个圆环同一套比例，去掉 A+ 那一档
-  const GRADE_RATIO = { SS: 1, S: 1, A: 0.84, B: 0.68, C: 0.52, D: 0.36 };
+  const GRADE_RATIO = { SSH: 1, SH: 1, F: 0, SS: 1, S: 1, A: 0.84, B: 0.68, C: 0.52, D: 0.36 };
 
   // 和页面上的四类失误同一个色（ui.js 的 CATS）
   const CATS = [
-    ["ability", "超出能力范围", "#ff9f6e"],
-    ["rhythm", "节奏感弱", "#6ee7ff"],
-    ["distraction", "分神", "#c792ff"],
-    ["slip", "随机失手", "#8b93b5"],
+    ["ability", "超出能力范围", "#ff9955"],
+    ["rhythm", "节奏感弱", "#55ccff"],
+    ["distraction", "分神", "#c888ff"],
+    ["slip", "随机失手", "#948aa8"],
   ];
 
   function num(v, digits) {
@@ -49,16 +47,12 @@
     return (n > 0 ? "+" : n < 0 ? "−" : "") + Math.abs(n).toFixed(d);
   }
 
-  // osu!mania 官方评级（按准确率）。SS 只在满分时给，浮点误差不算
-  function officialGrade(acc) {
-    const a = Number(acc);
-    if (!isFinite(a)) return "—";
-    if (a >= 99.9995) return "SS";
-    if (a >= 95) return "S";
-    if (a >= 90) return "A";
-    if (a >= 80) return "B";
-    if (a >= 70) return "C";
-    return "D";
+  function officialGrade(sm) {
+    if (sm.rank && Object.prototype.hasOwnProperty.call(GRADE_COLOR, sm.rank)) return sm.rank;
+    const c = sm.counts || {};
+    if ((c.perfect || c.great) && !(c.good || c.ok || c.meh || c.miss)) return "SS";
+    const a = Number(sm.accuracy);
+    return !Number.isFinite(a) ? "—" : a >= 95 ? "S" : a >= 90 ? "A" : a >= 80 ? "B" : a >= 70 ? "C" : "D";
   }
 
   function clipText(ctx, text, maxW) {
@@ -164,104 +158,64 @@
   }
 
   function paintBackground(ctx) {
-    const g = ctx.createLinearGradient(0, 0, W * 0.4, H);
-    g.addColorStop(0, "#0a0d1a");
-    g.addColorStop(0.5, "#111731");
-    g.addColorStop(1, "#171f40");
+    const g = ctx.createLinearGradient(0, 0, W * 0.35, H);
+    g.addColorStop(0, "#141017");
+    g.addColorStop(0.5, "#1f1826");
+    g.addColorStop(1, "#271d30");
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, W, H);
 
-    let r = ctx.createRadialGradient(180, -120, 20, 180, -120, 780);
-    r.addColorStop(0, "rgba(124,92,255,0.40)");
-    r.addColorStop(1, "rgba(124,92,255,0)");
+    // 顶部 osu! 标志粉光晕
+    let r = ctx.createRadialGradient(180, -100, 20, 180, -100, 820);
+    r.addColorStop(0, "rgba(255,102,170,0.34)");
+    r.addColorStop(1, "rgba(255,102,170,0)");
     ctx.fillStyle = r;
     ctx.fillRect(0, 0, W, H);
 
-    r = ctx.createRadialGradient(960, H + 80, 20, 960, H + 80, 720);
-    r.addColorStop(0, "rgba(34,211,238,0.20)");
-    r.addColorStop(1, "rgba(34,211,238,0)");
+    // 底部 lazer 天青光晕
+    r = ctx.createRadialGradient(960, H + 60, 20, 960, H + 60, 740);
+    r.addColorStop(0, "rgba(102,204,255,0.20)");
+    r.addColorStop(1, "rgba(102,204,255,0)");
     ctx.fillStyle = r;
     ctx.fillRect(0, 0, W, H);
+
+    // 顶部 osu! 粉强调细条
+    const bar = ctx.createLinearGradient(0, 0, W, 0);
+    bar.addColorStop(0, "#ff66aa");
+    bar.addColorStop(0.55, "#ff85bc");
+    bar.addColorStop(1, "#66ccff");
+    ctx.fillStyle = bar;
+    ctx.fillRect(0, 0, W, 6);
   }
 
-  // 平面装饰：构成主义那一路——硬边三角、十字网格、细规线、同心底圆。
-  // 全部压在内容下面，最亮的一层也只有 12% 白，保证不影响读数。
+  // osu!lazer 几何三角装饰：压在内容下面，保证不影响读数
   function paintDecor(ctx) {
     ctx.save();
 
-    // 底纹：90px 一格的极淡横线，像印刷品的版心参考线
-    ctx.strokeStyle = "rgba(255,255,255,0.018)";
-    ctx.lineWidth = 1;
-    for (let y = 90; y < H; y += 90) {
+    function tri(cx, cy, size, fill, stroke) {
+      const h = size * 0.866;
       ctx.beginPath();
-      ctx.moveTo(0, y + 0.5);
-      ctx.lineTo(W, y + 0.5);
-      ctx.stroke();
-    }
-
-    // 左下角：一个直角三角，描边 + 内侧浅填充
-    ctx.strokeStyle = "rgba(255,255,255,0.10)";
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.moveTo(0, H - 20);
-    ctx.lineTo(0, H - 250);
-    ctx.lineTo(268, H - 20);
-    ctx.closePath();
-    ctx.stroke();
-    ctx.fillStyle = "rgba(255,255,255,0.028)";
-    ctx.beginPath();
-    ctx.moveTo(0, H - 96);
-    ctx.lineTo(0, H - 210);
-    ctx.lineTo(150, H - 96);
-    ctx.closePath();
-    ctx.fill();
-
-    // 左栏十字网格：4 × 5，间距 52，正好落在评级圈左边的空白里
-    ctx.strokeStyle = "rgba(255,255,255,0.12)";
-    ctx.lineWidth = 1.3;
-    const arm = 6;
-    for (let col = 0; col < 4; col += 1) {
-      for (let row = 0; row < 5; row += 1) {
-        const cx = 96 + col * 52;
-        const cy = 430 + row * 52;
-        ctx.beginPath();
-        ctx.moveTo(cx - arm, cy);
-        ctx.lineTo(cx + arm, cy);
-        ctx.moveTo(cx, cy - arm);
-        ctx.lineTo(cx, cy + arm);
+      ctx.moveTo(cx, cy - h * 0.62);
+      ctx.lineTo(cx + size / 2, cy + h * 0.38);
+      ctx.lineTo(cx - size / 2, cy + h * 0.38);
+      ctx.closePath();
+      if (fill) {
+        ctx.fillStyle = fill;
+        ctx.fill();
+      }
+      if (stroke) {
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = 1.4;
         ctx.stroke();
       }
     }
 
-    // 右栏：一条竖规线带三处刻度，收住右侧的空白
-    ctx.strokeStyle = "rgba(255,255,255,0.12)";
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    ctx.moveTo(998.5, 430);
-    ctx.lineTo(998.5, 690);
-    ctx.stroke();
-    [430, 560, 690].forEach((y) => {
-      ctx.beginPath();
-      ctx.moveTo(984, y + 0.5);
-      ctx.lineTo(998.5, y + 0.5);
-      ctx.stroke();
-    });
-
-    // 两个实心小方块，给整张图一点重音（一个紫、一个青）
-    ctx.fillStyle = "rgba(124,92,255,0.55)";
-    ctx.fillRect(96, 372, 12, 12);
-    ctx.fillStyle = "rgba(34,211,238,0.45)";
-    ctx.fillRect(974, 706, 10, 10);
-
-    // 右上角：两道细斜线，跟左下的三角形成对角呼应
-    ctx.strokeStyle = "rgba(255,255,255,0.06)";
-    ctx.lineWidth = 1.2;
-    for (let i = 0; i < 2; i += 1) {
-      ctx.beginPath();
-      ctx.moveTo(790 + i * 34, 150);
-      ctx.lineTo(1016 + i * 34, -60);
-      ctx.stroke();
-    }
+    tri(110, H - 110, 300, "rgba(255,102,170,0.065)", "rgba(255,102,170,0.16)");
+    tri(235, H - 55, 170, "rgba(102,204,255,0.05)", null);
+    tri(945, 220, 230, "rgba(255,102,170,0.055)", "rgba(255,204,230,0.11)");
+    tri(835, 165, 120, "rgba(102,204,255,0.05)", null);
+    tri(126, 515, 110, "rgba(255,102,170,0.05)", "rgba(255,204,230,0.09)");
+    tri(962, 610, 140, "rgba(255,204,34,0.04)", "rgba(255,204,230,0.08)");
 
     ctx.restore();
   }
@@ -276,11 +230,23 @@
     const x = PAD + SIZE + 16;
     ctx.textAlign = "left";
     ctx.fillStyle = "#ffffff";
-    ctx.font = "700 26px " + FONT;
-    ctx.fillText("Can I get a better score?", x, 86);
+    ctx.font = "800 26px " + FONT;
+    ctx.fillText("osu!mania", x, 84);
+    const tw = ctx.measureText("osu!mania").width;
+    ctx.save();
+    roundRect(ctx, x + tw + 10, 64, 34, 23, 11.5);
+    ctx.fillStyle = "rgba(255,102,170,0.20)";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,102,170,0.48)";
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+    ctx.fillStyle = "#ff99c8";
+    ctx.font = "800 12px " + FONT;
+    ctx.fillText("4K", x + tw + 18, 80);
+    ctx.restore();
     ctx.fillStyle = DIM;
-    ctx.font = "400 13px " + FONT;
-    ctx.fillText("osu!mania 4K 回放分析", x, 112);
+    ctx.font = "500 13px " + FONT;
+    ctx.fillText("回放分析 · 成绩卡", x, 110);
 
     const rp = data.replay || {};
     const right = W - PAD;
@@ -319,19 +285,19 @@
       rp.rate ? Number(rp.rate).toFixed(2) + "×" : "",
     ].filter(Boolean);
     const subY = 238 + (lines.length - 1) * lineH + 42;
-    ctx.fillStyle = "#a8afcb";
+    ctx.fillStyle = DIM;
     ctx.font = "400 17px " + FONT;
     ctx.fillText(clipText(ctx, bits.join("  ·  "), INNER), PAD, subY);
     return subY;
   }
 
   const JUDGES = [
-    ["perfect", "MAX", "#7ef2d0"],
-    ["great", "300", "#ffd479"],
-    ["good", "200", "#9fe870"],
-    ["ok", "100", "#8fb8ff"],
-    ["meh", "50", "#c9a0ff"],
-    ["miss", "MISS", "#ff6b8a"],
+    ["perfect", "MAX", "#88f2ff"],
+    ["great", "300", "#ffd647"],
+    ["good", "200", "#88dd44"],
+    ["ok", "100", "#55aaff"],
+    ["meh", "50", "#c077ff"],
+    ["miss", "MISS", "#ff4d6d"],
   ];
 
   // 判定分布：六个颜色的点 + 名字 + 次数，整体居中。这一段是为了填中段，
@@ -366,8 +332,8 @@
 
   function paintGrade(ctx, data, subY, statsTop) {
     const sm = data.summary || {};
-    const grade = officialGrade(sm.accuracy);
-    const color = GRADE_COLOR[grade] || "#7c5cff";
+    const grade = officialGrade(sm);
+    const color = GRADE_COLOR[grade] || "#ff66aa";
 
     const bandTop = subY + 24;
     const bandBottom = statsTop - 30;
@@ -422,7 +388,8 @@
     const modeLabel = data.judgeMode === "v2" ? "v2" : data.judgeMode === "classic" ? "classic" : "v1";
     ctx.fillStyle = DIM;
     ctx.font = "400 15px " + FONT;
-    ctx.fillText("准确率（" + modeLabel + "）", W / 2, accY + 32);
+    ctx.fillText("准确率（" + modeLabel + "） · " +
+      (sm.rankSource === "replay" ? "回放评级" : "换算评级"), W / 2, accY + 32);
     ctx.textAlign = "left";
 
     paintJudgeRow(ctx, data, accY + 78);
@@ -433,8 +400,9 @@
     const cells = [
       // 段位下面再挂一行算法与读数（Roxy 8.42 / Sunny 4.21 星），别让人以为这是游戏里的段位
       { label: "段位", value: danLabel || "—", sub: danNote || "" },
-      { label: "最大连击", value: sm.maxCombo === undefined ? "—" : String(sm.maxCombo) },
-      { label: "整局偏移", value: signed(sm.meanDelta, 1) + " ms" },
+      { label: sm.native ? "最大连击（回放）" : "最大连击（重算）",
+        value: String(sm.originalCombo ?? sm.maxCombo ?? "—") },
+      { label: "整局偏移", value: signed(sm.medianDelta, 1) + " ms" },
       { label: "UR", value: num(sm.ur, 0) },
     ];
     const gap = 20;
@@ -480,7 +448,7 @@
     roundRect(ctx, PAD, by, INNER, bh, 7);
     ctx.clip();
     if (!total) {
-      ctx.fillStyle = "rgba(126,242,208,0.55)";
+      ctx.fillStyle = "rgba(136,221,68,0.72)";
       ctx.fillRect(PAD, by, INNER, bh);
     } else {
       let x = PAD;
