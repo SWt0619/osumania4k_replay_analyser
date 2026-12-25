@@ -26,18 +26,19 @@
     return Object.prototype.toString.call(v) === '[object Array]';
   };
 
-  // 内置色板（opts.theme 与 CSS 变量都缺省时用这套）
+  // 内置色板（opts.theme 与 CSS 变量都缺省时用这套 osu! 配色）
   var DEFAULT_THEME = {
-    text: '#eef0ff',
-    dim: '#a8aecb',
-    grid: 'rgba(255,255,255,0.10)',
-    accent: '#7c5cff',
-    accent2: '#22d3ee',
-    warn: '#ffd479',
-    ability: '#ff9f6e',
-    rhythm: '#6ee7ff',
-    distraction: '#c792ff',
-    miss: '#ff6b8a',
+    text: '#f6f1f6',
+    dim: '#bcaec4',
+    grid: 'rgba(255,204,230,0.11)',
+    accent: '#ff66aa',
+    accent2: '#66ccff',
+    warn: '#ffbb44',
+    ability: '#ff9955',
+    rhythm: '#55ccff',
+    distraction: '#c888ff',
+    j50: '#c077ff',
+    miss: '#ff4d6d',
     bg: 'transparent'
   };
 
@@ -62,6 +63,7 @@
     rhythm: ['--rhythm', '--cat-rhythm', '--c-rhythm'],
     distraction: ['--distraction', '--cat-distraction', '--c-distraction'],
     slip: ['--slip', '--cat-slip', '--c-slip'],
+    j50: ['--j-50'],
     miss: ['--miss', '--j-miss', '--danger', '--error'],
     bg: ['--chart-bg']
   };
@@ -679,6 +681,7 @@
   // 所以这里只管"画成什么样"；布局怎么分高度是 layoutTimelineBands 的事。
   // 绘制顺序仍然是 NPS → 准确率 → UR → 标签，与分层（z 序）有关，别随手调换。
   function drawNpsBand(ctx, g, npsPts, nn, th) {
+    if (!nn || !npsPts || !npsPts.length) return;
     var k;
     // 面积（accent 20% 透明度）
     ctx.beginPath();
