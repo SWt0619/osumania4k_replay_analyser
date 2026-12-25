@@ -560,6 +560,9 @@ def _harvest_audio(osz_path: str, audio_dir: str, want_md5: str) -> tuple[bool, 
 
     返回（包里有这张谱面, {谱面 MD5: 音频文件名}）。一次整包几十 MB 只服务一个
     难度太亏，同包换难度时直接查这张表就能命中。
+
+    两遍扫描：先核对包里确实包含 want_md5 并优先抽它自己的音频，再顺手抽其余难度
+    （避免 >24 首的段位/练习包里目标排在后面被上限截断，也避免下错包时落一地孤儿文件）。
     """
     want = (want_md5 or "").lower()
     maps: dict[str, str] = {}
@@ -568,6 +571,8 @@ def _harvest_audio(osz_path: str, audio_dir: str, want_md5: str) -> tuple[bool, 
     try:
         with zipfile.ZipFile(osz_path) as z:
             names = z.namelist()
+            records: list[tuple[tuple[str, ...], str, bool]] = []
+            want_found = not want
             for name in names:
                 if not name.lower().endswith(".osu"):
                     continue
@@ -581,15 +586,27 @@ def _harvest_audio(osz_path: str, audio_dir: str, want_md5: str) -> tuple[bool, 
                 entry = _pick_audio(names, audio_name)
                 if not entry:
                     continue
+                digests = tuple(_md5_variants(data))
+                is_want = bool(want and want in digests)
+                if is_want:
+                    want_found = True
+                records.append((digests, entry, is_want))
+
+            if want and not want_found:
+                return False, {}
+
+            # 目标谱面的音频永远排在最前面抽，保证不被 MAX_HARVEST_FILES / BYTES 截断
+            records.sort(key=lambda r: not r[2])
+            for digests, entry, is_want in records:
                 if entry not in picked:
-                    if len(picked) >= MAX_HARVEST_FILES or total_bytes >= MAX_HARVEST_BYTES:
+                    if (not is_want) and (len(picked) >= MAX_HARVEST_FILES or total_bytes >= MAX_HARVEST_BYTES):
                         continue
                     picked[entry], size = _extract_by_content(z, entry, audio_dir)
                     total_bytes += size
                 file_name = picked.get(entry) or ""
                 if not file_name:
                     continue
-                for digest in _md5_variants(data):
+                for digest in digests:
                     maps[digest] = file_name
     except (OSError, zipfile.BadZipFile):
         return False, {}
